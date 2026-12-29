@@ -242,11 +242,12 @@ function createServer(env: Env): McpServer {
     'consolidate_memories',
     {
       description:
-        'Consolidate memories for an agent using AI — merges related memories into fewer, cleaner ones. ' +
-        'Use dry_run=true to preview without making changes.',
+        'Use AI to find redundant memories for an agent and propose merges. ' +
+        'Never changes memories: proposals wait for a human to approve them in the dashboard. ' +
+        'Use dry_run=true to see proposals without saving them for review.',
       inputSchema: {
         agent_id: z.string().min(1).describe('Agent whose memories to consolidate'),
-        dry_run: z.boolean().default(false).describe('Preview changes without writing'),
+        dry_run: z.boolean().default(false).describe('Return proposals without saving them'),
       },
     },
     async (args) => {
@@ -312,9 +313,5 @@ export default {
     }
 
     return new Response('Not Found', { status: 404 });
-  },
-
-  async scheduled(_event: ScheduledEvent, env: Env): Promise<void> {
-    await runConsolidation(env.DB, env.AI, null, 'cron', false);
   },
 } satisfies ExportedHandler<Env>;

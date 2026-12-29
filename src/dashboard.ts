@@ -212,20 +212,15 @@ input:focus { outline: 2px solid var(--accent); outline-offset: 1px; border-colo
     <!-- Consolidation panel -->
     <div class="consol-panel">
       <h3>Memory Consolidation</h3>
-      <p>Groups related memories by shared tags and merges them using Workers AI — reducing noise and keeping context tight. Runs automatically at 2 AM UTC daily.</p>
+      <p>Uses Workers AI to find redundant memories and suggest merges. Nothing changes until you approve a suggestion, and approved merges can be undone.</p>
       <div style="display:flex;gap:.75rem;flex-wrap:wrap">
-        <button class="btn btn-ghost" @click="consolidate(true)" :disabled="consolidating">
-          <span x-show="!consolidating">Preview (dry run)</span>
-          <span x-show="consolidating"><span class="spin"></span> Running…</span>
-        </button>
-        <button class="btn btn-primary" @click="consolidate(false)" :disabled="consolidating">
-          <span x-show="!consolidating">Run consolidation</span>
+        <button class="btn btn-primary" @click="consolidate()" :disabled="consolidating">
+          <span x-show="!consolidating">Find merges</span>
           <span x-show="consolidating"><span class="spin"></span> Running…</span>
         </button>
       </div>
       <div class="consol-result success" x-show="consolResult && consolResult.status === 'completed'" x-cloak>
-        <strong x-text="consolResult?.dry_run ? 'Preview result' : 'Done'"></strong> —
-        <span x-text="\`\${consolResult?.memories_before} memories → \${consolResult?.memories_after} · \${consolResult?.groups_merged} chunk(s) merged, \${consolResult?.groups_skipped} skipped\`"></span>
+        <span x-text="\`Reviewed \${consolResult?.memories_reviewed} memories · \${consolResult?.proposals?.length} merge(s) suggested · \${consolResult?.groups_skipped} group(s) skipped\`"></span>
         <div x-show="(consolResult?.ai_errors ?? []).length > 0" style="color:var(--danger);margin-top:.4rem;font-size:.78rem">
           AI errors: <span x-text="(consolResult?.ai_errors ?? []).join('; ')"></span>
         </div>
@@ -234,6 +229,33 @@ input:focus { outline: 2px solid var(--accent); outline-offset: 1px; border-colo
         Error: <span x-text="consolResult?.error"></span>
       </div>
     </div>
+
+    <!-- Proposals -->
+    <div class="consol-result fail" style="margin-bottom:1rem" x-show="proposalError" x-text="proposalError" x-cloak></div>
+    <template x-for="p in proposals" :key="p.id">
+      <div class="consol-panel">
+        <h3 x-text="(p.status === 'applied' ? 'Merged ' : 'Suggested merge of ') + p.sources.length + ' memories · ' + p.agent_id"></h3>
+        <template x-for="o in p.originals" :key="o.id">
+          <div class="consol-result">
+            <strong x-text="o.summary"></strong>
+            <div class="mem-content" style="margin:.35rem 0 0" x-text="o.content"></div>
+          </div>
+        </template>
+        <div class="consol-result success" style="margin-bottom:.875rem">
+          <span class="mem-age">Merged version</span><br>
+          <strong x-text="p.summary"></strong>
+          <div class="mem-content" style="margin:.35rem 0 0" x-text="p.content"></div>
+        </div>
+        <div class="mem-actions" x-show="p.status === 'pending'">
+          <button class="btn btn-primary btn-sm" :disabled="resolving" @click="resolveProposal(p.id, 'apply')">Approve merge</button>
+          <button class="btn btn-ghost btn-sm" :disabled="resolving" @click="resolveProposal(p.id, 'reject')">Keep originals</button>
+        </div>
+        <div class="mem-actions" x-show="p.status === 'applied'">
+          <button class="btn btn-ghost btn-sm" :disabled="resolving" @click="resolveProposal(p.id, 'undo')">Undo merge</button>
+        </div>
+      </div>
+    </template>
+    <button class="btn btn-ghost btn-sm" style="margin-bottom:1.5rem" @click="toggleApplied()" x-text="showApplied ? 'Hide approved merges' : 'Show approved merges'"></button>
 
     <!-- Toolbar -->
     <div class="toolbar">
@@ -299,7 +321,7 @@ input:focus { outline: 2px solid var(--accent); outline-offset: 1px; border-colo
             <span style="color:var(--muted)" x-text="r.triggered_by"></span>
           </div>
           <div x-show="r.status==='completed'" style="color:var(--muted)">
-            <span x-text="r.memories_before"></span>→<span x-text="r.memories_after"></span>
+            <span x-text="r.proposals_created == null ? r.memories_before + '→' + r.memories_after : r.proposals_created + ' suggested'"></span>
           </div>
           <div style="color:var(--muted)" x-text="relTime(r.started_at)"></div>
         </div>
@@ -327,6 +349,10 @@ function app() {
     loadingMem: false,
     consolidating: false,
     consolResult: null,
+    proposals: [],
+    showApplied: false,
+    resolving: false,
+    proposalError: '',
 
     async init() {
       const saved = sessionStorage.getItem('mcp-key');
@@ -342,7 +368,7 @@ function app() {
         sessionStorage.setItem('mcp-key', this.apiKey);
         this.authed = true;
         this.stats = await r.json();
-        await Promise.all([this.loadAgents(), this.loadMemories(), this.loadHistory()]);
+        await Promise.all([this.loadAgents(), this.loadMemories(), this.loadHistory(), this.loadProposals()]);
       } catch { this.loginError = 'Could not reach server.'; }
       finally { this.loggingIn = false; }
     },
@@ -374,10 +400,38 @@ function app() {
       this.history = r.ok ? await r.json() : [];
     },
 
+    async loadProposals() {
+      const agent = this.selectedAgent ? '&agent_id=' + encodeURIComponent(this.selectedAgent) : '';
+      const statuses = this.showApplied ? ['pending', 'applied'] : ['pending'];
+      const lists = await Promise.all(statuses.map(async s => {
+        const r = await this.get('/api/proposals?status=' + s + agent);
+        return r.ok ? r.json() : [];
+      }));
+      this.proposals = lists.flat();
+    },
+
+    async toggleApplied() {
+      this.showApplied = !this.showApplied;
+      await this.loadProposals();
+    },
+
+    async resolveProposal(id, action) {
+      this.resolving = true;
+      this.proposalError = '';
+      try {
+        const r = await fetch('/api/proposals/' + id + '/' + action, { method: 'POST', headers: this.headers() });
+        if (!r.ok) this.proposalError = (await r.json()).error;
+        await Promise.all([this.loadProposals(), this.loadMemories(), this.loadAgents()]);
+        const sr = await this.get('/api/stats');
+        if (sr.ok) this.stats = await sr.json();
+      } catch (e) { this.proposalError = String(e); }
+      this.resolving = false;
+    },
+
     async selectAgent(id) {
       this.selectedAgent = id;
       this.expanded = null;
-      await Promise.all([this.loadMemories(), this.loadHistory()]);
+      await Promise.all([this.loadMemories(), this.loadHistory(), this.loadProposals()]);
     },
 
     async toggle(m) {
@@ -398,25 +452,17 @@ function app() {
       if (sr.ok) this.stats = await sr.json();
     },
 
-    async consolidate(dryRun) {
+    async consolidate() {
       this.consolidating = true;
       this.consolResult = null;
       try {
         const r = await fetch('/api/consolidate', {
           method: 'POST',
           headers: { ...this.headers(), 'Content-Type': 'application/json' },
-          body: JSON.stringify({ agent_id: this.selectedAgent, dry_run: dryRun }),
+          body: JSON.stringify({ agent_id: this.selectedAgent ?? undefined }),
         });
-        const data = await r.json();
-        data.dry_run = dryRun;
-        this.consolResult = data;
-        if (!dryRun && data.status === 'completed') {
-          await Promise.all([this.loadMemories(), this.loadAgents(), this.loadHistory()]);
-          const sr = await this.get('/api/stats');
-          if (sr.ok) this.stats = await sr.json();
-        } else if (!dryRun) {
-          await this.loadHistory();
-        }
+        this.consolResult = await r.json();
+        await Promise.all([this.loadProposals(), this.loadHistory()]);
       } catch (e) {
         this.consolResult = { status: 'failed', error: String(e) };
       }

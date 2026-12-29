@@ -1,18 +1,20 @@
-name = "memory-mcp"
+name = "memory-mcp-v2"
 main = "src/index.ts"
 compatibility_date = "2025-08-01"
 compatibility_flags = ["nodejs_compat"]
 
 [[d1_databases]]
 binding = "DB"
-database_name = "memory-mcp"
-database_id = "5fbe9a2c-484f-478b-8659-7348352f03df"
+database_name = "memory-mcp-v2"
+database_id = "ef3857f2-302c-47dc-b849-892f7b34f98c"
 
 [ai]
 binding = "AI"
 
 [triggers]
-crons = ["0 2 * * *"]
+# Deliberately empty: deploying this removes the old nightly consolidation.
+# Deleting the section instead would leave the deployed cron running.
+crons = []
 
 [vars]
 # API key is set via: wrangler secret put API_KEY

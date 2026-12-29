@@ -1,0 +1,8 @@
+# Local-only D1 for tests; no AI binding, so tests never touch the network.
+name = "memory-mcp-test"
+compatibility_date = "2025-08-01"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "test"
+database_id = "test"

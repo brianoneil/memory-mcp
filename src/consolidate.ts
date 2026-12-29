@@ -1,49 +1,90 @@
 import { ulid } from 'ulid';
 import { Memory, MemoryRow, rowToMemory } from './types.js';
+import { ProposalDraft, markStaleProposals, saveProposals } from './proposals.js';
 
 export interface ConsolidationResult {
   run_id: string;
   agent_id: string | null;
-  memories_before: number;
-  memories_after: number;
+  memories_reviewed: number;
+  proposals: ProposalDraft[];
   groups_processed: number;
-  groups_merged: number;
   groups_skipped: number;
   ai_errors: string[];
   status: 'completed' | 'failed';
   error?: string;
 }
 
-interface AiConsolidated {
+interface AiMerge {
+  sources: number[]; // 1-based positions in the input group
   content: string;
   summary: string;
-  tags: string[];
-  importance: number;
 }
 
-async function callAI(ai: Ai, memories: Memory[]): Promise<AiConsolidated[] | null> {
+/** Reject the whole group if anything is malformed, rather than guessing what the model meant. */
+export function parseMerges(text: string, groupSize: number): AiMerge[] {
+  const jsonMatch = text.match(/\[[\s\S]*\]/);
+  if (!jsonMatch) throw new Error('AI returned no JSON array');
+  const parsed = JSON.parse(jsonMatch[0]) as unknown[];
+
+  const used = new Set<number>();
+  return parsed.map(item => {
+    const { sources, content, summary } = (item ?? {}) as Record<string, unknown>;
+    if (typeof content !== 'string' || !content.trim() || typeof summary !== 'string' || !summary.trim()) {
+      throw new Error('AI returned a merge without content or summary');
+    }
+    if (!Array.isArray(sources) || sources.length < 2) {
+      throw new Error('AI returned a merge with fewer than two sources');
+    }
+    for (const n of sources as unknown[]) {
+      if (typeof n !== 'number' || !Number.isInteger(n) || n < 1 || n > groupSize || used.has(n)) {
+        throw new Error('AI returned an invalid or repeated source number');
+      }
+      used.add(n);
+    }
+    return { sources: sources as number[], content, summary };
+  });
+}
+
+function toDraft(merge: AiMerge, group: Memory[]): ProposalDraft {
+  const originals = merge.sources.map(n => group[n - 1]!);
+  return {
+    agent_id: originals[0]!.agent_id,
+    sources: originals.map(m => ({ id: m.id, updated_at: m.updated_at })),
+    content: merge.content,
+    summary: merge.summary,
+    tags: [...new Set(originals.flatMap(m => m.tags))],
+    importance: Math.max(...originals.map(m => m.importance)),
+    metadata: {
+      ...Object.assign({}, ...originals.map(m => m.metadata)),
+      consolidated_from: originals.map(m => m.id),
+    },
+    memory_created_at: Math.min(...originals.map(m => m.created_at)),
+  };
+}
+
+async function callAI(ai: Ai, memories: Memory[]): Promise<AiMerge[]> {
   const memoriesText = memories
     .map((m, i) =>
       `[${i + 1}] Summary: ${m.summary}\nContent: ${m.content}\nTags: ${m.tags.join(', ')}\nImportance: ${m.importance}`
     )
     .join('\n\n---\n\n');
 
-  const prompt = `You are a memory consolidation assistant. Review these ${memories.length} memories and merge any that cover the same topic or contain redundant information. Keep memories that are about genuinely different topics separate.
+  const prompt = `You are a memory consolidation assistant. Review these ${memories.length} memories and find any that say the same thing about the same subject.
 
 Rules:
-- Merge memories about the same subject into ONE concise memory
-- Keep content to 2-4 sentences max per memory
+- Only merge memories that are redundant. Leave different topics alone.
+- Do NOT merge memories that contradict each other
+- Keep every distinct fact, name, number and date from the originals
 - Summary must be 1-2 sentences
-- Set importance to the highest value among merged memories
-- Tags should be the union of merged memories (max 8 most relevant)
-- Return a JSON array of the resulting memories (fewer than input if merges happened)
+- "sources" lists the input numbers being merged (at least 2). Use each number at most once.
+- Do not mention memories that need no merge. If nothing should be merged, return []
 - Return ONLY valid JSON, no other text
 
 Input memories:
 ${memoriesText}
 
 Return exactly this format:
-[{"content":"...","summary":"...","tags":["..."],"importance":3}]`;
+[{"sources":[1,3],"content":"...","summary":"..."}]`;
 
   try {
     const response = await (ai as any).run('@cf/meta/llama-3.3-70b-instruct-fp8-fast', {
@@ -61,23 +102,7 @@ Return exactly this format:
       const raw = r['response'] ?? (r['result'] as Record<string,unknown> | undefined)?.['response'] ?? '';
       text = typeof raw === 'string' ? raw : JSON.stringify(raw);
     }
-    text = text.trim();
-    // Extract JSON array
-    const jsonMatch = text.match(/\[[\s\S]*\]/);
-    if (!jsonMatch) return null;
-
-    const parsed = JSON.parse(jsonMatch[0]) as unknown[];
-    if (!Array.isArray(parsed) || parsed.length === 0) return null;
-
-    return parsed
-      .filter((item): item is Record<string, unknown> => typeof item === 'object' && item !== null)
-      .map(item => ({
-        content: String(item['content'] ?? ''),
-        summary: String(item['summary'] ?? ''),
-        tags: Array.isArray(item['tags']) ? (item['tags'] as unknown[]).map(String) : [],
-        importance: Math.min(5, Math.max(1, Number(item['importance'] ?? 3))),
-      }))
-      .filter(m => m.content && m.summary);
+    return parseMerges(text, memories.length);
   } catch (e) {
     throw new Error(`Workers AI error: ${e instanceof Error ? e.message : String(e)}`);
   }
@@ -95,147 +120,90 @@ function chunkMemories(memories: Memory[], chunkSize: number): Memory[][] {
   return chunks;
 }
 
+/** Ask the AI for possible merges and save them for review. Never changes memories. */
 export async function runConsolidation(
   db: D1Database,
   ai: Ai,
   agentId: string | null,
-  triggeredBy: 'cron' | 'agent' | 'manual',
+  triggeredBy: 'agent' | 'manual',
   dryRun = false
 ): Promise<ConsolidationResult> {
-  const runId = ulid();
-  const now = Date.now();
-  const aiErrors: string[] = [];
+  const result: ConsolidationResult = {
+    run_id: ulid(),
+    agent_id: agentId,
+    memories_reviewed: 0,
+    proposals: [],
+    groups_processed: 0,
+    groups_skipped: 0,
+    ai_errors: [],
+    status: 'completed',
+  };
 
   if (!dryRun) {
     await db.prepare(
       `INSERT INTO consolidation_runs (id, agent_id, triggered_by, started_at, status)
        VALUES (?, ?, ?, ?, 'running')`
-    ).bind(runId, agentId, triggeredBy, now).run();
+    ).bind(result.run_id, agentId, triggeredBy, Date.now()).run();
   }
 
   try {
-    let agentIds: string[];
-    if (agentId) {
-      agentIds = [agentId];
-    } else {
-      const rows = await db.prepare(`SELECT DISTINCT agent_id FROM memories`).all<{ agent_id: string }>();
-      agentIds = (rows.results ?? []).map(r => r.agent_id);
+    if (!dryRun) await markStaleProposals(db);
+
+    // Only long_term memories (working_state is replaced, not merged) that are
+    // not already waiting for review in another proposal
+    const agentFilter = agentId ? ` AND agent_id = ?` : '';
+    const rows = await db
+      .prepare(
+        `SELECT * FROM memories
+         WHERE memory_class = 'long_term'${agentFilter}
+           AND id NOT IN (
+             SELECT json_extract(s.value, '$.id')
+             FROM consolidation_proposals p, json_each(p.sources) s
+             WHERE p.status = 'pending')
+         ORDER BY importance DESC, updated_at DESC`
+      )
+      .bind(...(agentId ? [agentId] : []))
+      .all<MemoryRow>();
+
+    const byAgent = new Map<string, Memory[]>();
+    for (const m of rows.results.map(rowToMemory)) {
+      byAgent.set(m.agent_id, [...(byAgent.get(m.agent_id) ?? []), m]);
     }
+    result.memories_reviewed = rows.results.length;
 
-    let totalBefore = 0;
-    let totalAfter = 0;
-    let totalGroupsProcessed = 0;
-    let totalGroupsMerged = 0;
-    let totalGroupsSkipped = 0;
-
-    for (const aid of agentIds) {
-      // Only consolidate long_term memories — working_state is replaced, not merged
-      const rows = await db
-        .prepare(`SELECT * FROM memories WHERE agent_id = ? AND memory_class = 'long_term' ORDER BY importance DESC, updated_at DESC`)
-        .bind(aid)
-        .all<MemoryRow>();
-
-      const memories = (rows.results ?? []).map(rowToMemory);
-      totalBefore += memories.length;
-
-      if (memories.length < 2) {
-        totalAfter += memories.length;
-        continue;
-      }
-
-      // Chunk memories into groups of 8 for AI processing
-      const chunks = chunkMemories(memories, 8);
-
-      for (const chunk of chunks) {
-        totalGroupsProcessed++;
-
-        let consolidated: AiConsolidated[] | null = null;
+    for (const memories of byAgent.values()) {
+      for (const group of chunkMemories(memories, 8)) {
+        if (group.length < 2) continue;
+        result.groups_processed++;
         try {
-          consolidated = await callAI(ai, chunk);
+          const drafts = (await callAI(ai, group)).map(m => toDraft(m, group));
+          if (!dryRun) await saveProposals(db, result.run_id, drafts);
+          result.proposals.push(...drafts);
         } catch (e) {
-          aiErrors.push(e instanceof Error ? e.message : String(e));
-          totalGroupsSkipped++;
-          totalAfter += chunk.length;
-          continue;
+          result.ai_errors.push(e instanceof Error ? e.message : String(e));
+          result.groups_skipped++;
         }
-
-        if (!consolidated || consolidated.length >= chunk.length) {
-          // AI returned same count or failed — nothing to merge here
-          totalAfter += chunk.length;
-          if (!consolidated) totalGroupsSkipped++;
-          continue;
-        }
-
-        // Merge happened
-        totalGroupsMerged++;
-
-        if (!dryRun) {
-          // Delete originals
-          for (const m of chunk) {
-            await db.prepare(`DELETE FROM memories WHERE id = ?`).bind(m.id).run();
-          }
-
-          // Store consolidated memories
-          const mergeNow = Date.now();
-          for (const c of consolidated) {
-            const newId = ulid();
-            await db.prepare(
-              `INSERT INTO memories (id, agent_id, content, summary, tags, importance, metadata, created_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
-            ).bind(
-              newId, aid,
-              c.content, c.summary,
-              JSON.stringify(c.tags),
-              c.importance,
-              JSON.stringify({ consolidated_from: chunk.map(m => m.id), consolidated_at: mergeNow }),
-              mergeNow, mergeNow
-            ).run();
-          }
-        }
-
-        totalAfter += consolidated.length;
       }
     }
-
-    const result: ConsolidationResult = {
-      run_id: runId,
-      agent_id: agentId,
-      memories_before: totalBefore,
-      memories_after: totalAfter,
-      groups_processed: totalGroupsProcessed,
-      groups_merged: totalGroupsMerged,
-      groups_skipped: totalGroupsSkipped,
-      ai_errors: aiErrors,
-      status: 'completed',
-    };
 
     if (!dryRun) {
       await db.prepare(
         `UPDATE consolidation_runs
-         SET status='completed', completed_at=?, memories_before=?, memories_after=?, groups_processed=?
+         SET status='completed', completed_at=?, memories_before=?, memories_after=?, groups_processed=?, proposals_created=?
          WHERE id=?`
-      ).bind(Date.now(), totalBefore, totalAfter, totalGroupsProcessed, runId).run();
+      ).bind(
+        Date.now(), result.memories_reviewed, result.memories_reviewed,
+        result.groups_processed, result.proposals.length, result.run_id
+      ).run();
     }
-
-    return result;
   } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
+    result.status = 'failed';
+    result.error = err instanceof Error ? err.message : String(err);
     if (!dryRun) {
       await db.prepare(
         `UPDATE consolidation_runs SET status='failed', completed_at=?, error=? WHERE id=?`
-      ).bind(Date.now(), msg, runId).run();
+      ).bind(Date.now(), result.error, result.run_id).run();
     }
-    return {
-      run_id: runId,
-      agent_id: agentId,
-      memories_before: 0,
-      memories_after: 0,
-      groups_processed: 0,
-      groups_merged: 0,
-      groups_skipped: 0,
-      ai_errors: aiErrors,
-      status: 'failed',
-      error: msg,
-    };
   }
+  return result;
 }

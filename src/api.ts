@@ -1,6 +1,6 @@
 import { Env, MemoryRow, rowToMemory } from './types.js';
 import { runConsolidation } from './consolidate.js';
-import { ulid } from 'ulid';
+import { ProposalStatus, applyProposal, listProposals, rejectProposal, undoProposal } from './proposals.js';
 
 function json(data: unknown, status = 200): Response {
   return new Response(JSON.stringify(data), {
@@ -129,7 +129,24 @@ export async function handleApi(request: Request, env: Env, pathname: string): P
     return json(rows.results ?? []);
   }
 
-  // POST /api/consolidate
+  // GET /api/proposals?status=pending&agent_id=X
+  if (pathname === '/api/proposals' && request.method === 'GET') {
+    const params = new URL(request.url).searchParams;
+    const status = (params.get('status') ?? 'pending') as ProposalStatus;
+    return json(await listProposals(env.DB, status, params.get('agent_id')));
+  }
+
+  // POST /api/proposals/:id/(apply|reject|undo)
+  const proposalMatch = pathname.match(/^\/api\/proposals\/([^/]+)\/(apply|reject|undo)$/);
+  if (proposalMatch && request.method === 'POST') {
+    const action = { apply: applyProposal, reject: rejectProposal, undo: undoProposal }[
+      proposalMatch[2] as 'apply' | 'reject' | 'undo'
+    ];
+    const result = await action(env.DB, proposalMatch[1]!);
+    return json(result, result.ok ? 200 : 409);
+  }
+
+  // POST /api/consolidate — saves proposals for review, never edits memories
   if (pathname === '/api/consolidate' && request.method === 'POST') {
     const body = await request.json() as { agent_id?: string; dry_run?: boolean };
     const result = await runConsolidation(

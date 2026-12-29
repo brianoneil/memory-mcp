@@ -5,7 +5,10 @@
   "scripts": {
     "dev": "wrangler dev",
     "deploy": "wrangler deploy",
-    "cf-typegen": "wrangler types"
+    "cf-typegen": "wrangler types",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit",
+    "backup": "mkdir -p backups && wrangler d1 execute memory-mcp-v2 --remote --json --command \"SELECT * FROM memories\" > backups/memories-$(date +%Y%m%d-%H%M%S).json"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.10.2",
@@ -13,8 +16,9 @@
     "zod": "^3.25.67"
   },
   "devDependencies": {
-    "@cloudflare/workers-types": "^4.20250821.0",
+    "@cloudflare/workers-types": "^5.20261225.1",
     "typescript": "^5.8.3",
+    "vitest": "^5.1.2",
     "wrangler": "^4.20.0"
   }
 }
