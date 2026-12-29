@@ -112,9 +112,13 @@ try {
   await call(ann, 'get_memory', { id: r.results[0].id });
   await call(ann, 'recall_feedback', { recall_id: r.recall_id, helpful: true });
   await new Promise(done => setTimeout(done, 1500)); // metrics are written after the reply
-  const m = (await rest('GET', '/api/metrics?days=1')).data;
+  let m = (await rest('GET', '/api/metrics?days=1')).data;
+  for (let i = 0; i < 10 && m.memories.awaiting_vectors > 0; i++) { // upgraded in the background after each save
+    await new Promise(done => setTimeout(done, 1000));
+    m = (await rest('GET', '/api/metrics?days=1')).data;
+  }
   check('metrics: searches, opens and feedback counted', m.recall.searches >= 10 && m.recall.opened_rate > 0 && m.recall.feedback_count >= 1, m.recall);
-  check('metrics: no missing vectors, no degraded searches', m.memories.missing_vectors === 0 && m.recall.degraded_rate === 0, [m.memories, m.recall]);
+  check('every memory got its full-quality vector', m.memories.awaiting_vectors === 0, m.memories);
   check('metrics: writes counted', m.writes.stored >= 12 && m.writes.duplicates_blocked >= 1 && m.writes.similar_flagged >= 1, m.writes);
 } finally {
   if (keep !== '--keep') {

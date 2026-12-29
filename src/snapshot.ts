@@ -1,0 +1,138 @@
+// Each worker instance keeps the memories a viewer can see in RAM, so searching needs one small database
+// trip. Every read still asks D1 what changed since the copy's revision, so results are never stale.
+import { MemoryClass, MemoryRow, Scope, Source, Viewer } from './types.js';
+
+const MAX_ROWS = 10_000;        // per viewer, most recently updated; older ones are still found by keyword
+const MAX_CACHED_ROWS = 30_000; // across viewers, about 40 MB
+
+export interface CachedMemory {
+  id: string;
+  agent_id: string;
+  summary: string;
+  tags: string[];
+  importance: number;
+  memory_class: MemoryClass;
+  scope: Scope;
+  scope_id: string;
+  source: Source;
+  created_at: number;
+  updated_at: number;
+  superseded_by: string | null;
+  vector: Int8Array | null;
+  scale: number; // multiplies a dot product with `vector` to give cosine similarity
+}
+
+export type Clause = { sql: string; args: (string | number)[] };
+interface Snapshot { rev: number; rows: Map<string, CachedMemory> }
+type DbRow = Pick<MemoryRow, 'id' | 'agent_id' | 'summary' | 'tags' | 'importance' | 'memory_class' | 'scope' | 'scope_id'
+  | 'source' | 'created_at' | 'updated_at' | 'superseded_by'> & { vector: string | null };
+
+export const COLUMNS = `m.id, m.agent_id, m.summary, m.tags, m.importance, m.memory_class, m.scope, m.scope_id,
+  m.source, m.created_at, m.updated_at, m.superseded_by`;
+
+const cache = new WeakMap<D1Database, Map<string, Snapshot>>();
+
+/** The single definition of which memories a viewer may see in recall. */
+export function visibleTo(v: Viewer, crossAgent = false): Clause {
+  if (crossAgent && v.admin) return { sql: '1=1', args: [] };
+  const parts = [`m.scope = 'shared'`, `(m.scope = 'agent' AND m.agent_id = ?)`];
+  const args: string[] = [v.agent_id];
+  if (v.project) { parts.push(`(m.scope = 'project' AND m.scope_id = ?)`); args.push(v.project); }
+  if (v.session_id) {
+    parts.push(`(m.scope = 'session' AND m.agent_id = ? AND m.scope_id = ?)`);
+    args.push(v.agent_id, v.session_id);
+  }
+  return { sql: `(${parts.join(' OR ')})`, args };
+}
+
+export function toCached(r: DbRow): CachedMemory {
+  const { vector: encoded, tags, ...rest } = r;
+  let vector: Int8Array | null = null;
+  let scale = 0;
+  if (encoded) {
+    const bin = atob(encoded);
+    vector = new Int8Array(bin.length);
+    let sum = 0;
+    for (let i = 0; i < bin.length; i++) {
+      const x = (bin.charCodeAt(i) << 24) >> 24;
+      vector[i] = x;
+      sum += x * x;
+    }
+    scale = 1 / (Math.sqrt(sum) || 1);
+  }
+  return { ...rest, tags: JSON.parse(tags) as string[], vector, scale };
+}
+
+export function cosine(query: Float32Array, m: CachedMemory): number {
+  const v = m.vector!;
+  let dot = 0;
+  for (let i = 0; i < v.length; i++) dot += query[i]! * v[i]!;
+  return dot * m.scale;
+}
+
+/**
+ * Current memories visible to the viewer. `extra` statements run in the same trip and the same
+ * database snapshot; their results are returned in order.
+ */
+export async function visibleMemories(
+  db: D1Database, viewer: Viewer, crossAgent = false, extra: D1PreparedStatement[] = []
+): Promise<{ memories: Map<string, CachedMemory>; extra: D1Result<any>[] }> {
+  const visible = visibleTo(viewer, crossAgent);
+  const key = JSON.stringify([visible.sql, visible.args]);
+  let snapshots = cache.get(db);
+  if (!snapshots) cache.set(db, (snapshots = new Map()));
+  const known = snapshots.get(key);
+
+  if (!known) {
+    const [rev, rows, ...rest] = await db.batch<any>([
+      db.prepare(`SELECT COALESCE(MAX(rev), 0) AS rev FROM memory_changes`),
+      db.prepare(
+        `SELECT ${COLUMNS}, e.vector FROM memories m LEFT JOIN memory_embeddings e ON e.memory_id = m.id
+         WHERE ${visible.sql} ORDER BY m.updated_at DESC LIMIT ${MAX_ROWS}`
+      ).bind(...visible.args),
+      ...extra,
+    ]);
+    const fresh: Snapshot = {
+      rev: rev!.results[0].rev,
+      rows: new Map((rows!.results as DbRow[]).map(r => [r.id, toCached(r)])),
+    };
+    // Another request may have stored a newer copy while we waited
+    if (fresh.rev >= (snapshots.get(key)?.rev ?? 0)) remember(snapshots, key, fresh);
+    return { memories: fresh.rows, extra: rest };
+  }
+
+  const [changes, ...rest] = await db.batch<any>([
+    // A change with no joined memory was deleted, or is not (or no longer) visible to this viewer
+    db.prepare(
+      `SELECT c.rev, c.memory_id, ${COLUMNS}, e.vector FROM memory_changes c
+       LEFT JOIN memories m ON m.id = c.memory_id AND ${visible.sql}
+       LEFT JOIN memory_embeddings e ON e.memory_id = m.id
+       WHERE c.rev > ? ORDER BY c.rev`
+    ).bind(...visible.args, known.rev),
+    ...extra,
+  ]);
+  const newest = changes!.results.at(-1)?.rev ?? 0;
+  // If a concurrent request already moved past this point, its changes include ours
+  if (newest > known.rev) {
+    for (const { rev: _, memory_id, ...row } of changes!.results as (DbRow & { rev: number; memory_id: string })[]) {
+      if (row.id) known.rows.set(memory_id, toCached(row));
+      else known.rows.delete(memory_id);
+    }
+    known.rev = newest;
+  }
+  remember(snapshots, key, known);
+  return { memories: known.rows, extra: rest };
+}
+
+/** Least recently used viewers are dropped first. */
+function remember(snapshots: Map<string, Snapshot>, key: string, s: Snapshot): void {
+  snapshots.delete(key);
+  snapshots.set(key, s);
+  let total = 0;
+  for (const x of snapshots.values()) total += x.rows.size;
+  for (const [k, x] of snapshots) {
+    if (total <= MAX_CACHED_ROWS || k === key) break;
+    snapshots.delete(k);
+    total -= x.rows.size;
+  }
+}

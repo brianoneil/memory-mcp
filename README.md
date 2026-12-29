@@ -33,9 +33,14 @@ An agent key can only act as its own agent. It cannot use the dashboard, approve
 
 **Importance** (1–5): 4 and 5 load at every session start. In search it only breaks near-ties, so an important but unrelated memory never outranks the right answer.
 
-**Search**: EmbeddingGemma vectors plus BM25 keywords. If nothing clears the relevance cutoff, `results` is empty and the closest few are returned as `weak_matches`. If Workers AI is down, writes still succeed and search falls back to keywords; the daily job fills in missing vectors.
+**Search**: vectors plus BM25 keywords. If nothing clears the relevance cutoff, `results` is empty and the closest few are returned as `weak_matches`. Searching never calls an AI service:
 
-**Consolidation** never edits memories. Suggestions wait in the dashboard; approving one archives the originals, and it can be undone.
+- The query is turned into a vector inside the worker by a small model (`src/encoder.bin`) trained to copy EmbeddingGemma. It is English only, and a little less accurate than the real model; see `eval/results.json`.
+- Each worker instance keeps a copy of the memories an agent can see. Every search asks D1 what changed since that copy, in the same trip as the keyword search, so results are never stale.
+- A new memory is saved at once with an approximate vector and is searchable immediately. EmbeddingGemma replaces that vector in the background, or in the daily job if Workers AI is down.
+
+
+**Consolidation** compares similar pairs with Clef 2, a Workers AI decision model, and uses Llama 3.3 only to write merged text. It never edits memories. Suggestions wait in the dashboard; approving one archives the originals, and it can be undone.
 
 ## Metrics
 
@@ -44,7 +49,7 @@ Every operation is recorded in the `events` table (90 days) and summarised in th
 - **Found nothing**, and the list of those searches: gaps in what is stored
 - **Weak match opened** rising: the relevance cutoff (`MIN_SCORE` in `src/search.ts`) is too strict
 - **Rated helpful** and **Result opened** falling: search is getting worse
-- **Keyword only** or **Missing vectors** above 0: Workers AI trouble
+- **Awaiting AI vectors** staying above 0: Workers AI trouble
 - **Suggestions approved**: whether the AI reviewer can be trusted
 
 ## Develop
@@ -64,4 +69,4 @@ Deploy with `npx wrangler d1 migrations apply memory-mcp-v2 --remote`, then `npx
 
 ## Limits
 
-Each search compares the 5,000 most recently updated memories the agent can see; older ones are still found by keyword. Past that scale, move vectors to Vectorize behind `src/search.ts`.
+Each search compares the 10,000 most recently updated memories the agent can see; older ones are still found by keyword. Past that scale, move vectors to Vectorize behind `src/search.ts`. The first search on a new worker instance is slower because it loads that copy. After restoring D1 to an earlier point in time, redeploy so no instance keeps a newer copy.

@@ -1,10 +1,11 @@
 import { ulid } from 'ulid';
-import { Vector, embedMemories, insertEmbedding, memoryText } from './embed.js';
-import { findSimilar, recall, RecalledMemory } from './search.js';
+import { insertProvisional, provisionalVector } from './embed.js';
+import { RecallParams, RecalledMemory, browse, findSimilar, keywordSearch, search, toFtsQuery } from './search.js';
+import { visibleMemories } from './snapshot.js';
 import { Memory, MemoryClass, MemoryRow, Scope, Source, UserError, Viewer, rowToMemory } from './types.js';
 
 // Similar enough that the agent should decide: same fact, changed fact, or unrelated. Tuned with `npm run eval`.
-export const SIMILAR_THRESHOLD = 0.55;
+export const SIMILAR_THRESHOLD = 0.47;
 
 // How widely each level is seen, narrowest first
 const REACH: Record<Scope, number> = { session: 0, agent: 1, project: 2, shared: 3 };
@@ -56,13 +57,11 @@ function insertMemory(db: D1Database, id: string, agentId: string, scopeId: stri
   );
 }
 
-/** An AI outage must not lose a memory: store it now, and embedMissing() fills the vector in later. */
-async function tryEmbed(ai: Ai, m: Pick<Memory, 'content' | 'summary'>): Promise<Vector | null> {
-  try { return (await embedMemories(ai, [memoryText(m)]))[0]!; } catch { return null; }
+async function getWritable(db: D1Database, viewer: Viewer, id: string): Promise<MemoryRow | null> {
+  return checkWritable(viewer, await db.prepare(`SELECT * FROM memories WHERE id = ?`).bind(id).first<MemoryRow>());
 }
 
-async function getWritable(db: D1Database, viewer: Viewer, id: string): Promise<MemoryRow | null> {
-  const row = await db.prepare(`SELECT * FROM memories WHERE id = ?`).bind(id).first<MemoryRow>();
+function checkWritable(viewer: Viewer, row: MemoryRow | null): MemoryRow | null {
   if (row && !viewer.admin && row.agent_id !== viewer.agent_id) {
     // Do not reveal another agent's private memory; shared ones are already visible to them
     if (row.scope === 'agent' || row.scope === 'session') return null;
@@ -71,32 +70,36 @@ async function getWritable(db: D1Database, viewer: Viewer, id: string): Promise<
   return row;
 }
 
-export async function storeMemory(db: D1Database, ai: Ai, viewer: Viewer, m: NewMemory): Promise<StoreResult> {
+/**
+ * Saves with an instant approximate vector so the caller does not wait for the AI.
+ * Run embedMissing() afterwards to replace it with the full-quality one.
+ */
+export async function storeMemory(db: D1Database, viewer: Viewer, m: NewMemory): Promise<StoreResult> {
   const scopeId = resolveScope(viewer, m.scope);
   const supersedes = [...new Set(m.supersedes ?? [])];
+
+  const { memories, extra } = await visibleMemories(db, viewer, false, [
+    db.prepare(
+      `SELECT id FROM memories WHERE agent_id = ? AND scope = ? AND scope_id = ? AND memory_class = ?
+         AND superseded_by IS NULL AND lower(trim(content)) = lower(trim(?)) LIMIT 1`
+    ).bind(viewer.agent_id, m.scope, scopeId, m.memory_class, m.content),
+    db.prepare(`SELECT * FROM memories WHERE id IN (SELECT value FROM json_each(?))`).bind(JSON.stringify(supersedes)),
+  ]);
+
   for (const id of supersedes) {
-    const old = await getWritable(db, viewer, id);
+    const old = checkWritable(viewer, (extra[1]!.results as MemoryRow[]).find(r => r.id === id) ?? null);
     if (!old) throw new UserError(`Cannot supersede ${id}: not found`);
     if (old.superseded_by) throw new UserError(`Cannot supersede ${id}: already superseded by ${old.superseded_by}`);
     if (REACH[m.scope] < REACH[old.scope]) {
       throw new UserError(`Cannot supersede ${id}: it is ${old.scope}-level, so others would lose the fact. Store this at the same level`);
     }
   }
+  const same = extra[0]!.results[0] as { id: string } | undefined;
+  if (same && supersedes.length === 0) return { id: same.id, stored: false, duplicate: true };
 
-  if (supersedes.length === 0) {
-    const same = await db
-      .prepare(
-        `SELECT id FROM memories WHERE agent_id = ? AND scope = ? AND scope_id = ? AND memory_class = ?
-           AND superseded_by IS NULL AND lower(trim(content)) = lower(trim(?)) LIMIT 1`
-      )
-      .bind(viewer.agent_id, m.scope, scopeId, m.memory_class, m.content)
-      .first<{ id: string }>();
-    if (same) return { id: same.id, stored: false, duplicate: true };
-  }
-
-  const vector = await tryEmbed(ai, m);
+  const vector = provisionalVector(m);
   const similar = vector && m.memory_class === 'long_term'
-    ? (await findSimilar(db, vector, { agent_id: viewer.agent_id, scope: m.scope, scope_id: scopeId }, SIMILAR_THRESHOLD))
+    ? findSimilar(memories, vector, { agent_id: viewer.agent_id, scope: m.scope, scope_id: scopeId }, SIMILAR_THRESHOLD)
         .filter(s => !supersedes.includes(s.id))
     : [];
 
@@ -104,7 +107,7 @@ export async function storeMemory(db: D1Database, ai: Ai, viewer: Viewer, m: New
   const now = Date.now();
   await db.batch([
     insertMemory(db, id, viewer.agent_id, scopeId, m, now),
-    ...(vector ? [insertEmbedding(db, id, vector)] : []),
+    ...(vector ? [insertProvisional(db, id, vector)] : []),
     ...supersedes.map(old =>
       db.prepare(`UPDATE memories SET superseded_by = ?, superseded_at = ? WHERE id = ? AND superseded_by IS NULL`)
         .bind(id, now, old)),
@@ -134,19 +137,19 @@ export async function supersedeMemory(db: D1Database, viewer: Viewer, oldId: str
 
 /** Swap in the new working state in one transaction. Each session has its own slot. */
 export async function replaceWorkingState(
-  db: D1Database, ai: Ai, viewer: Viewer,
+  db: D1Database, viewer: Viewer,
   m: Omit<NewMemory, 'memory_class' | 'scope' | 'source' | 'supersedes' | 'valid_from'>
 ): Promise<{ id: string; replaced: number }> {
   const scope: Scope = viewer.session_id ? 'session' : 'agent';
   const scopeId = resolveScope(viewer, scope);
-  const vector = await tryEmbed(ai, m);
+  const vector = provisionalVector(m);
   const id = ulid();
   const [removed] = await db.batch<{ id: string }>([
     db.prepare(
       `DELETE FROM memories WHERE agent_id = ? AND memory_class = 'working_state' AND scope = ? AND scope_id = ? RETURNING id`
     ).bind(viewer.agent_id, scope, scopeId),
     insertMemory(db, id, viewer.agent_id, scopeId, { ...m, memory_class: 'working_state', scope, source: 'observed' }, Date.now()),
-    ...(vector ? [insertEmbedding(db, id, vector)] : []),
+    ...(vector ? [insertProvisional(db, id, vector)] : []),
   ]);
   return { id, replaced: removed!.results.length };
 }
@@ -166,7 +169,7 @@ export async function getMemory(
 }
 
 export async function updateMemory(
-  db: D1Database, ai: Ai, viewer: Viewer, id: string,
+  db: D1Database, viewer: Viewer, id: string,
   patch: Partial<Pick<Memory, 'content' | 'summary' | 'tags' | 'importance' | 'metadata'>>
 ): Promise<boolean> {
   const row = await getWritable(db, viewer, id);
@@ -179,11 +182,11 @@ export async function updateMemory(
     importance: patch.importance ?? old.importance,
     metadata: patch.metadata ?? old.metadata,
   };
-  const vector = await tryEmbed(ai, next);
+  const vector = provisionalVector(next);
   await db.batch([
     db.prepare(`UPDATE memories SET content=?, summary=?, tags=?, importance=?, metadata=?, updated_at=? WHERE id=?`)
       .bind(next.content, next.summary, JSON.stringify(next.tags), next.importance, JSON.stringify(next.metadata), Date.now(), id),
-    ...(vector ? [insertEmbedding(db, id, vector)] : []),
+    ...(vector ? [insertProvisional(db, id, vector)] : []),
   ]);
   return true;
 }
@@ -198,30 +201,31 @@ export interface SessionContext {
   working_state: (RecalledMemory & { content: string })[];
   essentials: RecalledMemory[];
   relevant: RecalledMemory[];
-  degraded?: string;
 }
 
 /** Everything an agent needs to start: where it left off, what always matters, and what bears on this task. */
-export async function startSession(db: D1Database, ai: Ai, viewer: Viewer, task?: string): Promise<SessionContext> {
-  const [working, essentials, relevant] = await Promise.all([
+export async function startSession(db: D1Database, viewer: Viewer, task?: string): Promise<SessionContext> {
+  const query = task?.trim();
+  const relevantTo: RecallParams = { viewer, query, memory_class: 'long_term', limit: 8 };
+  const fts = query ? toFtsQuery(query) : '';
+  const { memories, extra } = await visibleMemories(db, viewer, false, [
     // Deliberately includes this agent's other sessions, so a new session can pick up the last one
     db.prepare(
       `SELECT * FROM memories WHERE agent_id = ? AND memory_class = 'working_state' ORDER BY updated_at DESC LIMIT 3`
-    ).bind(viewer.agent_id).all<MemoryRow>(),
-    recall(db, ai, { viewer, memory_class: 'long_term', min_importance: 4, limit: 12 }),
-    task ? recall(db, ai, { viewer, query: task, memory_class: 'long_term', limit: 8 }) : null,
+    ).bind(viewer.agent_id),
+    ...(fts ? [keywordSearch(db, relevantTo, fts)] : []),
   ]);
-  const seen = new Set(relevant?.results.map(r => r.id));
+  const relevant = query ? search(memories, relevantTo, query, extra[1]?.results ?? []).results : [];
+  const seen = new Set(relevant.map(r => r.id));
   return {
-    working_state: working.results.map(r => ({
+    working_state: (extra[0]!.results as MemoryRow[]).map(r => ({
       id: r.id, agent_id: r.agent_id, summary: r.summary, content: r.content, tags: JSON.parse(r.tags) as string[],
       importance: r.importance, memory_class: r.memory_class, scope: r.scope,
       ...(r.scope_id ? { scope_id: r.scope_id } : {}), source: r.source, created_at: r.created_at,
       staleness_days: Math.floor((Date.now() - r.updated_at) / 86_400_000),
     })),
-    essentials: essentials.results.filter(r => !seen.has(r.id)),
-    relevant: relevant?.results ?? [],
-    ...(relevant?.degraded ? { degraded: relevant.degraded } : {}),
+    essentials: browse(memories, { viewer, memory_class: 'long_term', min_importance: 4, limit: 12 }).filter(r => !seen.has(r.id)),
+    relevant,
   };
 }
 

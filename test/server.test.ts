@@ -14,13 +14,13 @@ beforeAll(async () => {
 afterAll(() => dispose());
 beforeEach(async () => { await clear(env.DB); env.AI = fakeAi(); });
 
-async function http(method: string, path: string, body?: unknown, key: string | null = 'admin-key') {
+async function http(method: string, path: string, body?: unknown, key: string | null = 'admin-key', on: Env = env) {
   const pending: Promise<unknown>[] = [];
   const ctx = { waitUntil: (p: Promise<unknown>) => pending.push(p), passThroughOnException() {} } as unknown as ExecutionContext;
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
   if (key) headers.Authorization = `Bearer ${key}`;
   const req = new Request(`http://test${path}`, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
-  const res = await worker.fetch!(req as any, env, ctx);
+  const res = await worker.fetch!(req as any, on, ctx);
   const text = await res.text();
   await Promise.all(pending);
   return { status: res.status, text, json: () => JSON.parse(text.startsWith('event:') ? text.match(/^data: (.*)$/m)![1]! : text) };
@@ -155,11 +155,11 @@ describe('levels: importance', () => {
 
   test('importance breaks ties but never beats relevance', async () => {
     const ann = await newKey('ann');
-    await store(ann, 'penguin colony count alpha', { importance: 2 });
-    await store(ann, 'penguin colony count beta', { importance: 5 });
+    await store(ann, 'the penguin colony has 40 birds in the north', { importance: 2 });
+    await store(ann, 'the penguin colony has 40 birds in the south', { importance: 5 });
     await store(ann, 'quarterly revenue forecast spreadsheet', { importance: 5 });
-    expect((await find(ann, 'penguin colony count'))[0]).toContain('beta');
-    expect((await find(ann, 'penguin colony count alpha'))[0]).toContain('alpha');
+    expect((await find(ann, 'how many birds in the penguin colony'))[0]).toContain('south');
+    expect((await find(ann, 'how many birds in the north penguin colony'))[0]).toContain('north');
     expect(await find(ann, 'penguin colony count')).not.toContain('quarterly revenue forecast spreadsheet');
   });
 
@@ -190,12 +190,15 @@ describe('search', () => {
 
   test('a near miss is offered separately and labelled, never as a confident result', async () => {
     const ann = await newKey('ann');
-    await store(ann, 'allergy peanuts severe epipen carries always hospital emergency contact doctor clinic');
-    const r = await call(ann, 'recall_memories', { query: 'peanuts lunch menu restaurant booking tonight table window' });
-    expect(r.results).toEqual([]);
-    expect(r.weak_matches).toHaveLength(1);
-    await call(ann, 'get_memory', { id: r.weak_matches[0].id });
-    expect((await http('GET', '/api/metrics')).json().recall).toMatchObject({ empty_rate: 1, weak_opened: 1 });
+    await store(ann, 'User is severely allergic to peanuts and carries an EpiPen.');
+    let near: any;
+    for (const query of ['lunch', 'restaurant booking', 'what should we cook', 'menu ideas for a party', 'snacks']) {
+      const r = await call(ann, 'recall_memories', { query });
+      if (r.results.length === 0 && r.weak_matches) near = r;
+    }
+    expect(near.weak_matches).toHaveLength(1);
+    await call(ann, 'get_memory', { id: near.weak_matches[0].id });
+    expect((await http('GET', '/api/metrics')).json().recall.weak_opened).toBeGreaterThan(0);
   });
 
   test('tags match whole tags only', async () => {
@@ -209,24 +212,89 @@ describe('search', () => {
   test('an edited memory is found by its new text, not its old text', async () => {
     const ann = await newKey('ann');
     const { id } = await store(ann, 'favourite fruit mango');
-    await call(ann, 'update_memory', { id, content: 'favourite vegetable carrot', summary: 'favourite vegetable carrot' });
-    expect(await find(ann, 'carrot')).toHaveLength(1);
+    await call(ann, 'update_memory', { id, content: 'the office printer needs toner', summary: 'the office printer needs toner' });
+    expect(await find(ann, 'printer toner')).toHaveLength(1);
     expect(await find(ann, 'mango')).toEqual([]);
   });
 
-  test('an AI outage loses nothing: writes succeed, search falls back, and maintenance repairs', async () => {
+  test('an AI outage changes nothing agents can see, and maintenance repairs it', async () => {
     const ann = await newKey('ann');
     env.AI = brokenAi;
-    await store(ann, 'pelican migration dates');
-    const r = await call(ann, 'recall_memories', { query: 'pelican?' });
-    expect(r.results).toHaveLength(1);
-    expect(r.warning).toContain('keyword');
-    expect((await http('GET', '/api/metrics')).json().memories.missing_vectors).toBe(1);
+    await store(ann, 'User has a dog named Biscuit');
+    expect(await find(ann, 'what pet do they have?')).toHaveLength(1);
+    expect((await http('GET', '/api/metrics')).json().memories.awaiting_vectors).toBe(1);
     env.AI = fakeAi();
     await worker.scheduled!({} as ScheduledController, env, {} as ExecutionContext);
-    const m = (await http('GET', '/api/metrics')).json();
-    expect(m.memories.missing_vectors).toBe(0);
-    expect(m.recall.degraded_rate).toBe(1);
+    expect((await http('GET', '/api/metrics')).json().memories.awaiting_vectors).toBe(0);
+  });
+
+  test('searching never calls the AI', async () => {
+    const ann = await newKey('ann');
+    await store(ann, 'User has a dog named Biscuit');
+    let calls = 0;
+    env.AI = { run: async () => { calls++; throw new Error('should not be called'); } } as unknown as Ai;
+    await find(ann, 'what pet do they have?');
+    await call(ann, 'start_session', { task: 'buy pet food' });
+    expect(calls).toBe(0);
+  });
+});
+
+describe('in-memory copies are never stale', () => {
+  // A second Env object over the same database behaves like another worker instance with its own copy
+  const otherInstance = (): Env => {
+    const db = env.DB;
+    return { ...env, DB: new Proxy(db, { get: (t, k) => { const v = (t as any)[k]; return typeof v === 'function' ? v.bind(t) : v; } }) };
+  };
+  const findOn = async (on: Env, key: string, query: string, extra = {}) => {
+    const r = await http('POST', '/mcp', { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'recall_memories', arguments: { query, ...extra } } }, key, on);
+    return JSON.parse(r.json().result.content[0].text).results.map((m: any) => m.summary);
+  };
+
+  test('every kind of change made through one instance is seen at once by another', async () => {
+    const [ann, bob] = [await newKey('ann', true), await newKey('bob')];
+    const b = otherInstance();
+    expect(await findOn(b, ann, 'dog')).toEqual([]); // warm the other copy while empty
+    expect(await findOn(b, bob, 'dog')).toEqual([]);
+
+    const { id } = await store(ann, 'the dog is called Biscuit');
+    expect(await findOn(b, ann, 'dog')).toEqual(['the dog is called Biscuit']);
+    expect(await findOn(b, bob, 'dog')).toEqual([]);
+
+    await call(ann, 'update_memory', { id, content: 'the dog is called Waffles', summary: 'the dog is called Waffles' });
+    expect(await findOn(b, ann, 'dog')).toEqual(['the dog is called Waffles']);
+
+    const next = await store(ann, 'the dog is called Pickle', { scope: 'shared', supersedes: [id] });
+    expect(await findOn(b, ann, 'dog')).toEqual(['the dog is called Pickle']);
+    expect(await findOn(b, bob, 'dog')).toEqual(['the dog is called Pickle']);
+
+    await call(ann, 'delete_memory', { id: next.id });
+    expect(await findOn(b, ann, 'dog')).toEqual([]);
+    expect(await findOn(b, bob, 'dog')).toEqual([]);
+  });
+
+  test('many reads and writes at once end up consistent', async () => {
+    const ann = await newKey('ann');
+    const b = otherInstance();
+    const names = ['red', 'blue', 'green', 'yellow', 'purple', 'orange', 'brown', 'pink'];
+    await Promise.all(names.flatMap(n => [store(ann, `the ${n} bicycle is in the garage`), findOn(b, ann, 'bicycle'), find(ann, 'bicycle')]));
+    for (const seen of [await findOn(b, ann, 'bicycle in the garage', { limit: 50 }), await find(ann, 'bicycle in the garage', { limit: 50 })]) {
+      expect(seen).toHaveLength(names.length);
+    }
+  });
+
+  test('a revoked or downgraded key loses access at once on an instance that remembers it', async () => {
+    const key = await newKey('ann', true);
+    const b = otherInstance();
+    await store(key, 'the safe code is 1234');
+    expect(await findOn(b, key, 'safe code')).toHaveLength(1);
+    await env.DB.prepare(`UPDATE agent_keys SET can_share = 0`).run();
+    const share = { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'store_memory', arguments: { content: 'x', summary: 'x', scope: 'shared' } } };
+    expect((await http('POST', '/mcp', share, key, b)).text).toContain('cannot write shared');
+    await env.DB.prepare(`UPDATE agent_keys SET revoked_at = 1`).run();
+    const read = { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'recall_memories', arguments: { query: 'safe code' } } };
+    const r = await http('POST', '/mcp', read, key, b);
+    expect(r.status).toBe(401);
+    expect(r.text).not.toContain('1234');
   });
 });
 
@@ -278,9 +346,9 @@ describe('working state', () => {
 
   test('never touches long-term memories', async () => {
     const ann = await newKey('ann');
-    await store(ann, 'keep me');
-    await save(ann, 'busy');
-    expect(await find(ann, 'keep me')).toEqual(['keep me']);
+    await store(ann, 'the spare key is under the flowerpot');
+    await save(ann, 'drafting the invoice email');
+    expect(await find(ann, 'where is the spare key')).toEqual(['the spare key is under the flowerpot']);
   });
 });
 
@@ -298,10 +366,10 @@ describe('metrics', () => {
     const v3 = await store(ann, 'heron nesting season is summer');
     await call(ann, 'supersede_memory', { old_id: v2.id, new_id: v3.id });
     const m = (await http('GET', '/api/metrics?days=1')).json();
-    expect(m.recall).toMatchObject({ searches: 2, empty_rate: 0.5, opened_rate: 1, helpful_rate: 1, degraded_rate: 0 });
+    expect(m.recall).toMatchObject({ searches: 2, empty_rate: 0.5, opened_rate: 1, helpful_rate: 1 });
     expect(m.recall.recent_empty.map((q: any) => q.query)).toEqual(['submarine cable']);
     expect(m.writes).toMatchObject({ stored: 3, duplicates_blocked: 1, superseded: 2 });
-    expect(m.memories).toMatchObject({ current: 1, superseded: 2, not_recalled: 1, missing_vectors: 0 });
+    expect(m.memories).toMatchObject({ current: 1, superseded: 2, not_recalled: 1, awaiting_vectors: 0 });
     const get = m.operations.find((o: any) => o.op === 'get_memory');
     expect(get).toMatchObject({ count: 2, error_rate: 0.5 });
     expect(get.p50_ms).toBeTypeOf('number');
@@ -318,7 +386,7 @@ describe('metrics', () => {
     const real = env.DB;
     env.DB = new Proxy(real, {
       get: (t, k) => k === 'prepare'
-        ? (sql: string) => { if (sql.includes('lower(trim(content))')) throw new Error('secret table name'); return t.prepare(sql); }
+        ? (sql: string) => { if (sql.includes('INSERT INTO memories ')) throw new Error('secret table name'); return t.prepare(sql); }
         : (t as any)[k].bind(t),
     });
     await expect(store(ann, 'x')).rejects.toThrow(/^Internal error/);

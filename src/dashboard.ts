@@ -233,7 +233,7 @@ select { background: var(--surface2); color: var(--text); border: 1px solid var(
         </button>
       </div>
       <div class="consol-result success" x-show="consolResult && consolResult.status === 'completed'" x-cloak>
-        <span x-text="\`Reviewed \${consolResult?.memories_reviewed} memories · \${consolResult?.proposals?.length} suggestion(s) · \${consolResult?.groups_skipped} group(s) skipped\`"></span>
+        <span x-text="\`Reviewed \${consolResult?.memories_reviewed} memories · \${consolResult?.proposals?.length} suggestion(s) · \${consolResult?.failures} failed\`"></span>
         <div x-show="(consolResult?.ai_errors ?? []).length > 0" style="color:var(--danger);margin-top:.4rem;font-size:.78rem">
           AI errors: <span x-text="(consolResult?.ai_errors ?? []).join('; ')"></span>
         </div>
@@ -493,12 +493,11 @@ function app() {
         { label: 'Result opened', value: this.pct(m.recall.opened_rate), help: 'Searches where the agent then opened a result within 30 minutes. Summaries are often enough, so watch the trend, not the number' },
         { label: 'Weak match opened', value: m.recall.weak_opened, help: 'Times an agent opened a below-cutoff match. If this grows, the relevance cutoff is too strict' },
         { label: 'Rated helpful', value: this.pct(m.recall.helpful_rate), help: 'From ' + m.recall.feedback_count + ' recall_feedback reports' },
-        { label: 'Keyword only', value: this.pct(m.recall.degraded_rate), help: 'Searches made while the embedding model was unavailable. Should be near 0' },
         { label: 'Stored', value: m.writes.stored, help: 'New memories' },
         { label: 'Duplicates blocked', value: m.writes.duplicates_blocked, help: 'Identical memories not stored again' },
         { label: 'Facts replaced', value: m.writes.superseded, help: 'Outdated memories retired by agents' },
         { label: 'Never recalled', value: m.memories.not_recalled + ' of ' + m.memories.current, help: 'Current memories no search or session returned in this period' },
-        { label: 'Missing vectors', value: m.memories.missing_vectors, help: 'Memories found by keyword only until the daily job fills them in. Should be 0' },
+        { label: 'Awaiting AI vectors', value: m.memories.awaiting_vectors, help: 'Searchable now with an approximate vector. Should return to 0 within seconds of a save; if not, Workers AI is having trouble' },
         { label: 'Suggestions approved', value: this.pct(m.review.approval_rate), help: 'How often you agree with the AI reviewer' },
       ];
     },

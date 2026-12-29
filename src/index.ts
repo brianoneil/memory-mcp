@@ -8,9 +8,16 @@ import { consolidationDetail, runConsolidation } from './consolidate.js';
 import { getDashboardHTML } from './dashboard.js';
 import { deleteMemory, getMemory, listAgents, replaceWorkingState, startSession, storeMemory, supersedeMemory, updateMemory } from './db.js';
 import { embedMissing } from './embed.js';
+import { loadEncoder } from './encoder.js';
+import encoderFile from './encoder.bin';
 import { pruneEvents, record } from './metrics.js';
 import { recall } from './search.js';
 import { Env, SCOPES, SOURCES, UserError, Viewer } from './types.js';
+
+loadEncoder(encoderFile);
+
+// Safe to start before the key is verified, because they change nothing
+const READ_ONLY = new Set(['start_session', 'recall_memories', 'get_memory', 'list_agents', 'get_current_time']);
 
 const INSTRUCTIONS = `Long-term memory that persists between conversations.
 - Call start_session first. It returns where you left off and what you should already know.
@@ -36,6 +43,8 @@ const summaryArg = z.string().trim().min(1).max(1_000);
 function createServer(env: Env, ctx: ExecutionContext, who: Identity): McpServer {
   const server = new McpServer({ name: 'memory-mcp', version: '2.0.0' }, { instructions: INSTRUCTIONS });
   const { DB: db, AI: ai } = env;
+  // New text is searchable at once through an approximate vector; the real one follows after the reply
+  const upgradeVectors = () => ctx.waitUntil(embedMissing(db, ai).catch(e => console.error('Embedding delayed', e)));
 
   /** Registers a tool with identity checks, error handling and metrics built in. */
   function tool<S extends z.ZodRawShape>(
@@ -79,9 +88,9 @@ function createServer(env: Env, ctx: ExecutionContext, who: Identity): McpServer
       task: z.string().max(4_000).optional().describe('What you are about to do, in a sentence'),
     },
     async (args, viewer) => {
-      const context = await startSession(db, ai, viewer, args.task);
+      const context = await startSession(db, viewer, args.task);
       const ids = [...context.working_state, ...context.essentials, ...context.relevant].map(m => m.id);
-      return { data: { now: new Date().toISOString(), ...context }, detail: { task: args.task, ids, degraded: context.degraded } };
+      return { data: { now: new Date().toISOString(), ...context }, detail: { task: args.task, ids } };
     }
   );
 
@@ -107,11 +116,12 @@ function createServer(env: Env, ctx: ExecutionContext, who: Identity): McpServer
       metadata: z.record(z.unknown()).default({}),
     },
     async (args, viewer) => {
-      const r = await storeMemory(db, ai, viewer, {
+      const r = await storeMemory(db, viewer, {
         content: args.content, summary: args.summary, tags: args.tags, importance: args.importance,
         memory_class: args.memory_class, metadata: args.metadata, scope: args.scope, source: args.source,
         supersedes: args.supersedes, valid_from: args.valid_from ? Date.parse(args.valid_from) : undefined,
       });
+      if (r.stored) upgradeVectors();
       return {
         data: r,
         detail: {
@@ -142,9 +152,10 @@ function createServer(env: Env, ctx: ExecutionContext, who: Identity): McpServer
       importance: importanceArg.default(3), metadata: z.record(z.unknown()).default({}),
     },
     async (args, viewer) => {
-      const r = await replaceWorkingState(db, ai, viewer, {
+      const r = await replaceWorkingState(db, viewer, {
         content: args.content, summary: args.summary, tags: args.tags, importance: args.importance, metadata: args.metadata,
       });
+      upgradeVectors();
       return { data: r, detail: { id: r.id, replaced: r.replaced } };
     }
   );
@@ -168,12 +179,12 @@ function createServer(env: Env, ctx: ExecutionContext, who: Identity): McpServer
     async (args, viewer) => {
       if (args.cross_agent && !viewer.admin) throw new UserError('cross_agent needs the admin key. Shared and project memories are already included');
       const recallId = ulid();
-      const r = await recall(db, ai, { viewer, ...args });
+      const r = await recall(db, { viewer, ...args });
       return {
-        data: { recall_id: recallId, results: r.results, ...(r.weak_matches ? { weak_matches: r.weak_matches } : {}), ...(r.degraded ? { warning: 'Semantic search is unavailable; these are keyword matches only' } : {}) },
+        data: { recall_id: recallId, results: r.results, ...(r.weak_matches ? { weak_matches: r.weak_matches } : {}) },
         eventId: recallId,
         detail: {
-          query: args.query, mode: r.mode, degraded: r.degraded, limit: args.limit,
+          query: args.query, limit: args.limit,
           ids: r.results.map(m => m.id), weak_ids: r.weak_matches?.map(m => m.id), top_score: (r.results[0] ?? r.weak_matches?.[0])?.score,
         },
       };
@@ -212,7 +223,8 @@ function createServer(env: Env, ctx: ExecutionContext, who: Identity): McpServer
     },
     async (args, viewer) => {
       const { id, agent_id: _, ...patch } = args;
-      if (!(await updateMemory(db, ai, viewer, id, patch))) throw new UserError('Not found');
+      if (!(await updateMemory(db, viewer, id, patch))) throw new UserError('Not found');
+      upgradeVectors();
       return { data: { id, updated: true }, detail: { id } };
     },
     false
@@ -252,6 +264,22 @@ function createServer(env: Env, ctx: ExecutionContext, who: Identity): McpServer
   return server;
 }
 
+function isReadOnly(body: unknown): boolean {
+  const { method, params } = (body ?? {}) as { method?: string; params?: { name?: string } };
+  return method === 'tools/call' && READ_ONLY.has(params?.name ?? '');
+}
+
+async function handleMcp(request: Request, body: unknown, env: Env, ctx: ExecutionContext, who: Identity): Promise<Response> {
+  // Many MCP clients omit the Accept header
+  const headers = new Headers(request.headers);
+  headers.set('Accept', 'application/json, text/event-stream');
+  headers.set('Content-Type', 'application/json');
+  const server = createServer(env, ctx, who);
+  const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
+  await server.connect(transport);
+  return transport.handleRequest(new Request(request.url, { method: 'POST', headers }), { parsedBody: body });
+}
+
 export default {
   async fetch(request, env, ctx): Promise<Response> {
     const { pathname } = new URL(request.url);
@@ -265,27 +293,22 @@ export default {
 
     if (!pathname.startsWith('/api/') && pathname !== '/mcp') return new Response('Not Found', { status: 404 });
 
-    const who = await authenticate(request, env);
-    if (!who) return json({ error: 'Unauthorized' }, 401);
+    const { assumed, verified } = await authenticate(request, env);
 
     if (pathname.startsWith('/api/')) {
+      const who = await verified;
+      if (!who) return json({ error: 'Unauthorized' }, 401);
       if (!who.admin) return json({ error: 'The REST API needs the admin key' }, 403);
       return (await handleApi(request, env, pathname)) ?? json({ error: 'Not found' }, 404);
     }
 
+    const body: unknown = request.method === 'POST' ? await request.json().catch(() => undefined) : undefined;
+    const early = assumed && isReadOnly(body) ? handleMcp(request, body, env, ctx, assumed) : null;
+    early?.catch(() => {}); // reported below if we use it
+    const who = await verified;
+    if (!who) return json({ error: 'Unauthorized' }, 401);
     if (request.method !== 'POST') return new Response('Method Not Allowed', { status: 405 });
-
-    // Inject Accept header if missing — many MCP clients omit it
-    let normalized: Request = request;
-    if (!(request.headers.get('Accept') ?? '').includes('text/event-stream')) {
-      const headers = new Headers(request.headers);
-      headers.set('Accept', 'application/json, text/event-stream');
-      normalized = new Request(request, { headers });
-    }
-    const server = createServer(env, ctx, who);
-    const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined });
-    await server.connect(transport);
-    return transport.handleRequest(normalized);
+    return early && JSON.stringify(who) === JSON.stringify(assumed) ? early : handleMcp(request, body, env, ctx, who);
   },
 
   // Housekeeping only: fills in missing vectors and prunes old metrics. Never changes memories.

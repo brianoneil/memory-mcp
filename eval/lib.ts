@@ -1,11 +1,18 @@
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { getPlatformProxy } from 'wrangler';
+import { loadEncoder } from '../src/encoder.js';
 
 const CACHE = 'eval/.cache';
 
+export function loadEncoderFile() {
+  const b = readFileSync('src/encoder.bin');
+  loadEncoder(b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength) as ArrayBuffer);
+}
+
 /** Local throwaway D1 plus the real Workers AI, with AI replies cached on disk so reruns are fast and repeatable. */
 export async function setup() {
+  loadEncoderFile();
   mkdirSync(`${CACHE}/ai`, { recursive: true });
   const proxy = await getPlatformProxy<{ DB: D1Database; BASELINE_DB: D1Database; AI: Ai }>({ configPath: 'eval/wrangler.toml', persist: false });
   const db = proxy.env.DB;
@@ -31,7 +38,7 @@ export async function migrate(db: D1Database, upTo = '9999') {
   for (const file of readdirSync('migrations').sort().filter(f => f.slice(0, 4) <= upTo)) {
     const sql = readFileSync(`migrations/${file}`, 'utf8').replace(/--.*$/gm, '');
     // Split only where a new top-level statement starts, keeping trigger bodies whole
-    for (const stmt of sql.split(/;\s*(?=CREATE|ALTER|DROP|INSERT INTO memories_fts\(memories_fts\) |$)/)) {
+    for (const stmt of sql.split(/;\s*(?=CREATE|ALTER|DROP|INSERT INTO memories_fts\(memories_fts\) |INSERT INTO memory_changes \(memory_id, rev\) SELECT id, rowid|$)/)) {
       if (stmt.trim()) await db.prepare(stmt).run();
     }
   }

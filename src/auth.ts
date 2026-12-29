@@ -9,18 +9,39 @@ async function sha256(s: string): Promise<string> {
   return [...new Uint8Array(digest)].map(b => b.toString(16).padStart(2, '0')).join('');
 }
 
-export async function authenticate(request: Request, env: Env): Promise<Identity | null> {
+const recentlySeen = new WeakMap<D1Database, Map<string, Identity>>();
+const MAX_SEEN = 1000;
+
+/**
+ * `verified` is the real answer. `assumed` is what this key was last time, available without waiting for
+ * the database: use it to start read-only work early, but never reply until `verified` agrees.
+ */
+export async function authenticate(request: Request, env: Env): Promise<{ assumed: Identity | null; verified: Promise<Identity | null> }> {
+  const no = { assumed: null, verified: Promise.resolve(null) };
   const header = request.headers.get('Authorization') ?? '';
   const token = header.startsWith('Bearer ') ? header.slice(7).trim() : '';
-  if (!token) return null;
+  if (!token) return no;
   const hash = await sha256(token);
   // Comparing hashes means response timing reveals nothing about the key
-  if (env.API_KEY && hash === (await sha256(env.API_KEY))) return { admin: true };
-  const row = await env.DB
+  if (env.API_KEY && hash === (await sha256(env.API_KEY))) {
+    const admin: Identity = { admin: true };
+    return { assumed: admin, verified: Promise.resolve(admin) };
+  }
+  let seen = recentlySeen.get(env.DB);
+  if (!seen) recentlySeen.set(env.DB, (seen = new Map()));
+  const known = seen;
+  const verified = env.DB
     .prepare(`SELECT agent_id, can_share FROM agent_keys WHERE key_hash = ? AND revoked_at IS NULL`)
     .bind(hash)
-    .first<{ agent_id: string; can_share: number }>();
-  return row ? { admin: false, agent_id: row.agent_id, can_share: row.can_share === 1 } : null;
+    .first<{ agent_id: string; can_share: number }>()
+    .then((row): Identity | null => {
+      if (!row) { known.delete(hash); return null; }
+      const who: Identity = { admin: false, agent_id: row.agent_id, can_share: row.can_share === 1 };
+      if (known.size >= MAX_SEEN) known.clear();
+      known.set(hash, who);
+      return who;
+    });
+  return { assumed: known.get(hash) ?? null, verified };
 }
 
 export function toViewer(who: Identity, args: { agent_id?: string; project?: string; session_id?: string }): Viewer {

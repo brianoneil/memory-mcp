@@ -59,7 +59,7 @@ async function route(request: Request, env: Env, pathname: string): Promise<Resp
     const agentId = params.get('agent_id');
     const limit = number('limit', 50, 200);
     if (query) {
-      const r = await recall(db, ai, { viewer: admin, query, cross_agent: true, include_history: true, limit: 200 });
+      const r = await recall(db, { viewer: admin, query, cross_agent: true, include_history: true, limit: 200 });
       return json((r.weak_matches ?? r.results).filter(m => !agentId || m.agent_id === agentId).slice(0, limit));
     }
     const { results } = await db.prepare(
@@ -83,12 +83,13 @@ async function route(request: Request, env: Env, pathname: string): Promise<Resp
       if (importance !== undefined && !(Number.isInteger(importance) && importance >= 1 && importance <= 5)) {
         throw new UserError('importance must be a whole number from 1 to 5');
       }
-      const updated = await updateMemory(db, ai, admin, memoryId, {
+      const updated = await updateMemory(db, admin, memoryId, {
         content: body.content === undefined ? undefined : String(body.content),
         summary: body.summary === undefined ? undefined : String(body.summary),
         tags: Array.isArray(body.tags) ? body.tags.map(String) : undefined,
         importance,
       });
+      if (updated) await embedMissing(db, ai).catch(() => 0);
       return updated ? json({ updated }) : json({ error: 'Not found' }, 404);
     }
   }

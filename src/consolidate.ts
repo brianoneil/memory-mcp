@@ -1,186 +1,129 @@
 import { ulid } from 'ulid';
-import { EMBED_MODEL, Vector, decodeVector, embedMissing, similarity } from './embed.js';
+import { EMBED_MODEL, Vector, decodeVector, embedMissing, memoryText, similarity } from './embed.js';
 import { ProposalDraft, markStaleProposals, saveProposals } from './proposals.js';
 import { Memory, MemoryRow, rowToMemory } from './types.js';
 
-const REVIEW_MODEL = '@cf/meta/llama-3.3-70b-instruct-fp8-fast';
+// Judges each pair. 15x faster than asking a general model, and at least as accurate on our labelled pairs.
+const JUDGE_MODEL = '@cf/cloudflare/clef-2';
+// Only used to write the text of a merge.
+const WRITER_MODEL = '@cf/meta/llama-3.3-70b-instruct-fp8-fast';
 const MAX_GROUP = 8;
-// Memories less alike than this are never sent to the AI. Tuned with `npm run eval`.
-export const GROUP_THRESHOLD = 0.55;
+const MAX_PAIRS = 300;   // most similar first; run again after reviewing to continue
+const CONCURRENCY = 8;
+const MIN_CONFIDENCE = 0.6;
+// Memories less alike than this are never compared. Tuned with `npm run eval`.
+export const PAIR_THRESHOLD = 0.55;
 
 export interface ConsolidationResult {
   run_id: string;
   agent_id: string | null;
   memories_reviewed: number;
   proposals: ProposalDraft[];
-  groups_processed: number;
-  groups_skipped: number;
+  pairs_judged: number;
+  failures: number;
   ai_errors: string[];
   status: 'completed' | 'failed';
   error?: string;
 }
 
-interface Review {
-  merges: { sources: number[]; content: string; summary: string }[];
-  conflicts: { pair: [number, number]; reason: string }[];
-}
+export type Relation = 'duplicate' | 'conflict' | 'related';
+export interface Verdict { relation: Relation; confidence: number }
 
-const REVIEW_SCHEMA = {
-  type: 'object',
-  properties: {
-    merges: {
-      type: 'array',
-      items: {
-        type: 'object',
-        properties: {
-          sources: { type: 'array', items: { type: 'integer' } },
-          content: { type: 'string' },
-          summary: { type: 'string' },
-        },
-        required: ['sources', 'content', 'summary'],
-      },
-    },
-    conflicts: {
-      type: 'array',
-      items: {
-        type: 'object',
-        properties: { pair: { type: 'array', items: { type: 'integer' } }, reason: { type: 'string' } },
-        required: ['pair', 'reason'],
-      },
-    },
+const QUESTION = {
+  type: 'choice',
+  instructions: 'How do these two memories relate? The older one was recorded first.',
+  criteria: {
+    duplicate: 'Both state the same fact in different words, and both can be true now',
+    conflict: 'They give different values for the same fact, or the newer one says it was changed, moved, replaced or upgraded, so the older one is no longer true',
+    related: 'They are different facts, even if they are about the same person or system',
   },
-  required: ['merges', 'conflicts'],
 };
 
-/** Reject the whole group if anything is malformed, rather than guessing what the model meant. */
-export function parseReview(response: unknown, groupSize: number): Review {
-  let data = response;
-  if (typeof data === 'string') {
-    const json = data.match(/\{[\s\S]*\}/);
-    if (!json) throw new Error('AI returned no JSON object');
-    data = JSON.parse(json[0]);
+export async function judge(ai: Ai, older: string, newer: string): Promise<Verdict> {
+  const r = (await (ai as any).run(JUDGE_MODEL, { state: { older, newer }, questions: { relation: QUESTION } })) as any;
+  const answer = r?.answers?.relation;
+  const relation = answer?.choice;
+  const confidence = answer?.probabilities?.[relation];
+  if (!Object.hasOwn(QUESTION.criteria, relation ?? '') || typeof confidence !== 'number') {
+    throw new Error('Decision model returned an unexpected response');
   }
-  const { merges, conflicts } = (data ?? {}) as Record<string, unknown>;
-  if (!Array.isArray(merges) || !Array.isArray(conflicts)) throw new Error('AI returned the wrong JSON shape');
-
-  const used = new Set<number>();
-  const claim = (numbers: unknown, valid: (length: number) => boolean): number[] => {
-    if (!Array.isArray(numbers) || !valid(numbers.length)) throw new Error('AI returned the wrong number of memories');
-    for (const n of numbers as unknown[]) {
-      if (typeof n !== 'number' || !Number.isInteger(n) || n < 1 || n > groupSize || used.has(n)) {
-        throw new Error('AI returned an invalid or repeated memory number');
-      }
-      used.add(n);
-    }
-    return numbers as number[];
-  };
-
-  return {
-    merges: merges.map(item => {
-      const { sources, content, summary } = (item ?? {}) as Record<string, unknown>;
-      if (typeof content !== 'string' || !content.trim() || typeof summary !== 'string' || !summary.trim()) {
-        throw new Error('AI returned a merge without content or summary');
-      }
-      return { sources: claim(sources, n => n >= 2), content, summary };
-    }),
-    conflicts: conflicts.map(item => {
-      const { pair, reason } = (item ?? {}) as Record<string, unknown>;
-      return { pair: claim(pair, n => n === 2) as [number, number], reason: typeof reason === 'string' ? reason : '' };
-    }),
-  };
+  return { relation, confidence };
 }
 
-export async function reviewGroup(ai: Ai, group: Memory[]): Promise<Review> {
-  const list = group
-    .map((m, i) => `[${i + 1}] (recorded ${new Date(m.valid_from ?? m.created_at).toISOString().slice(0, 10)}) ${m.summary}` +
-      (m.summary === m.content ? '' : `\n${m.content}`))
-    .join('\n\n');
+/** Combine duplicates into one text. Throws rather than accept anything malformed. */
+export async function writeMerge(ai: Ai, memories: Memory[]): Promise<{ content: string; summary: string }> {
+  const prompt = `These memories state the same fact in different words. Combine them into one memory that keeps every name, number, date and detail and adds nothing. The summary must be 1-2 sentences.
 
-  const prompt = `You maintain an AI assistant's long-term memory. Compare the numbered memories below.
+${memories.map(m => `- ${memoryText(m)}`).join('\n')}
 
-"merges": sets of memories that state the SAME fact in different words. Combine each set into one memory that keeps every name, number, date and detail. The summary must be 1-2 sentences.
-"conflicts": pairs that give DIFFERENT values for the same fact, so both cannot be true now (for example two home cities, or two dates for one event). If one memory says a value was changed, moved, replaced or upgraded, the pair is a conflict, not a merge. Give a short reason.
-
-Memories that are merely related, such as two different facts about the same person or system, belong in neither list. Most memories belong in neither. Use each number at most once. Use empty lists when nothing applies.
-
-Memories:
-${list}
-
-Reply with JSON only: {"merges":[{"sources":[1,2],"content":"...","summary":"..."}],"conflicts":[{"pair":[3,4],"reason":"..."}]}`;
-
-  const response = (await (ai as any).run(REVIEW_MODEL, {
+Reply with JSON only: {"content":"...","summary":"..."}`;
+  const text = { type: 'string' };
+  const r = (await (ai as any).run(WRITER_MODEL, {
     messages: [{ role: 'user', content: prompt }],
-    response_format: { type: 'json_schema', json_schema: REVIEW_SCHEMA },
-    max_tokens: 2048,
+    response_format: {
+      type: 'json_schema',
+      json_schema: { type: 'object', properties: { content: text, summary: text }, required: ['content', 'summary'] },
+    },
+    max_tokens: 1024,
     temperature: 0,
   })) as { response?: unknown };
-  return parseReview(response?.response, group.length);
+  let data = r?.response;
+  if (typeof data === 'string') data = JSON.parse(data.match(/\{[\s\S]*\}/)?.[0] ?? 'null');
+  const { content, summary } = (data ?? {}) as Record<string, unknown>;
+  if (typeof content !== 'string' || !content.trim() || typeof summary !== 'string' || !summary.trim()) {
+    throw new Error('AI returned a merge without content or summary');
+  }
+  return { content, summary };
 }
 
-function toDrafts(review: Review, group: Memory[]): ProposalDraft[] {
-  const pick = (numbers: number[]) => numbers.map(n => group[n - 1]!);
-  const base = (memories: Memory[]) => ({
-    agent_id: memories[0]!.agent_id,
-    scope: memories[0]!.scope,
-    scope_id: memories[0]!.scope_id,
-    sources: memories.map(m => ({ id: m.id, updated_at: m.updated_at })),
-  });
+const recordedAt = (m: Memory) => m.valid_from ?? m.created_at;
+const byAge = (a: Memory, b: Memory) => recordedAt(a) - recordedAt(b) || (a.id < b.id ? -1 : 1);
 
-  const merges = review.merges.map((merge): ProposalDraft => {
-    const originals = pick(merge.sources);
-    return {
-      ...base(originals),
-      kind: 'merge',
-      reason: '',
-      content: merge.content,
-      summary: merge.summary,
-      tags: [...new Set(originals.flatMap(m => m.tags))],
-      importance: Math.max(...originals.map(m => m.importance)),
-      metadata: {
-        ...Object.assign({}, ...originals.map(m => m.metadata)),
-        consolidated_from: originals.map(m => m.id),
-      },
-      memory_created_at: Math.min(...originals.map(m => m.created_at)),
-    };
-  });
-
-  const conflicts = review.conflicts.map((conflict): ProposalDraft => {
-    // The dates decide which fact is newer, not the AI
-    const [older, newer] = pick(conflict.pair).sort((a, b) =>
-      (a.valid_from ?? a.created_at) - (b.valid_from ?? b.created_at) || (a.id < b.id ? -1 : 1)) as [Memory, Memory];
-    return {
-      ...base([older, newer]),
-      kind: 'supersede',
-      reason: conflict.reason,
-      content: newer.content,
-      summary: newer.summary,
-      tags: newer.tags,
-      importance: newer.importance,
-      metadata: {},
-      memory_created_at: newer.created_at,
-    };
-  });
-  return [...merges, ...conflicts];
+function draft(kind: ProposalDraft['kind'], memories: Memory[], rest: Pick<ProposalDraft,
+  'reason' | 'content' | 'summary' | 'tags' | 'importance' | 'metadata' | 'memory_created_at'>): ProposalDraft {
+  const { agent_id, scope, scope_id } = memories[0]!;
+  return { kind, agent_id, scope, scope_id, sources: memories.map(m => ({ id: m.id, updated_at: m.updated_at })), ...rest };
 }
 
-/** Greedy clusters of look-alike memories, most similar pairs first, each at most MAX_GROUP. */
-export function groupSimilar<T extends { vector: Vector }>(items: T[], threshold: number): T[][] {
-  const pairs: [number, number, number][] = [];
+const conflictDraft = (older: Memory, newer: Memory, confidence: number) => draft('supersede', [older, newer], {
+  reason: `The AI is ${Math.round(confidence * 100)}% confident these cannot both be true`,
+  content: newer.content, summary: newer.summary, tags: newer.tags, importance: newer.importance,
+  metadata: {}, memory_created_at: newer.created_at,
+});
+
+const mergeDraft = (originals: Memory[], text: { content: string; summary: string }) => draft('merge', originals, {
+  reason: '',
+  ...text,
+  tags: [...new Set(originals.flatMap(m => m.tags))],
+  importance: Math.max(...originals.map(m => m.importance)),
+  metadata: { ...Object.assign({}, ...originals.map(m => m.metadata)), consolidated_from: originals.map(m => m.id) },
+  memory_created_at: Math.min(...originals.map(m => m.created_at)),
+});
+
+type WithVector = Memory & { vector: Vector };
+
+/** Pairs worth asking about, most alike first. */
+export function similarPairs(items: WithVector[], threshold: number): [WithVector, WithVector][] {
+  const pairs: { s: number; pair: [WithVector, WithVector] }[] = [];
   for (let i = 0; i < items.length; i++) {
     for (let j = i + 1; j < items.length; j++) {
       const s = similarity(items[i]!.vector, items[j]!.vector);
-      if (s >= threshold) pairs.push([s, i, j]);
+      if (s >= threshold) pairs.push({ s, pair: [items[i]!, items[j]!].sort(byAge) as [WithVector, WithVector] });
     }
   }
-  pairs.sort((a, b) => b[0] - a[0]);
-  const groupOf = items.map((_, i) => [i]);
-  for (const [, i, j] of pairs) {
-    const a = groupOf[i]!, b = groupOf[j]!;
-    if (a === b || a.length + b.length > MAX_GROUP) continue;
-    a.push(...b);
-    for (const k of b) groupOf[k] = a;
-  }
-  return [...new Set(groupOf)].filter(g => g.length > 1).map(g => g.map(i => items[i]!));
+  return pairs.sort((a, b) => b.s - a.s).map(p => p.pair);
+}
+
+async function pool<T, R>(items: T[], fn: (item: T) => Promise<R>): Promise<PromiseSettledResult<R>[]> {
+  const out = new Array<PromiseSettledResult<R>>(items.length);
+  let next = 0;
+  await Promise.all(Array.from({ length: Math.min(CONCURRENCY, items.length) }, async () => {
+    while (next < items.length) {
+      const i = next++;
+      out[i] = (await Promise.allSettled([fn(items[i]!)]))[0]!;
+    }
+  }));
+  return out;
 }
 
 /** Ask the AI for possible merges and conflicts and save them for review. Never changes memories. */
@@ -196,8 +139,8 @@ export async function runConsolidation(
     agent_id: agentId,
     memories_reviewed: 0,
     proposals: [],
-    groups_processed: 0,
-    groups_skipped: 0,
+    pairs_judged: 0,
+    failures: 0,
     ai_errors: [],
     status: 'completed',
   };
@@ -231,28 +174,56 @@ export async function runConsolidation(
     result.memories_reviewed = rows.results.length;
 
     // Never compare across agents or levels: merging could expose a private memory
-    const byLevel = new Map<string, (Memory & { vector: Vector })[]>();
+    const byLevel = new Map<string, WithVector[]>();
     for (const { vector, ...row } of rows.results) {
       const key = JSON.stringify([row.agent_id, row.scope, row.scope_id]);
       const list = byLevel.get(key) ?? [];
       list.push({ ...rowToMemory(row), vector: decodeVector(vector) });
       byLevel.set(key, list);
     }
-
     const rejected = await rejectedPairs(db);
-    for (const memories of byLevel.values()) {
-      for (const group of groupSimilar(memories, GROUP_THRESHOLD)) {
-        result.groups_processed++;
-        try {
-          const drafts = toDrafts(await reviewGroup(ai, group), group).filter(d => !rejected.has(draftKey(d.sources)));
-          if (!dryRun) await saveProposals(db, result.run_id, drafts);
-          result.proposals.push(...drafts);
-        } catch (e) {
-          result.ai_errors.push(e instanceof Error ? e.message : String(e));
-          result.groups_skipped++;
-        }
+    const pairs = [...byLevel.values()]
+      .flatMap(level => similarPairs(level, PAIR_THRESHOLD))
+      .filter(pair => !rejected.has(draftKey(pair)))
+      .slice(0, MAX_PAIRS);
+
+    const fail = (reason: unknown) => {
+      result.failures++;
+      result.ai_errors.push(reason instanceof Error ? reason.message : String(reason));
+    };
+    const verdicts = await pool(pairs, ([older, newer]) => judge(ai, memoryText(older), memoryText(newer)));
+    result.pairs_judged = pairs.length;
+
+    // Each memory goes into at most one suggestion, surest verdicts first
+    const sure: { pair: [Memory, Memory]; verdict: Verdict }[] = [];
+    verdicts.forEach((v, i) => {
+      if (v.status === 'rejected') fail(v.reason);
+      else if (v.value.relation !== 'related' && v.value.confidence >= MIN_CONFIDENCE) sure.push({ pair: pairs[i]!, verdict: v.value });
+    });
+    sure.sort((a, b) => b.verdict.confidence - a.verdict.confidence);
+    const groupOf = new Map<string, Memory[]>();
+    const inConflict = new Set<string>();
+    const drafts: ProposalDraft[] = [];
+    for (const { pair: [older, newer], verdict } of sure) {
+      const [a, b] = [groupOf.get(older.id), groupOf.get(newer.id)];
+      if (inConflict.has(older.id) || inConflict.has(newer.id)) continue;
+      if (verdict.relation === 'conflict') {
+        if (a || b) continue;
+        inConflict.add(older.id).add(newer.id);
+        drafts.push(conflictDraft(older, newer, verdict.confidence));
+      } else if (!a || a !== b) {
+        const merged = [...(a ?? [older]), ...(b ?? [newer])];
+        if (merged.length <= MAX_GROUP) for (const m of merged) groupOf.set(m.id, merged);
       }
     }
+
+    const groups = [...new Set(groupOf.values())].map(g => g.sort(byAge)).filter(g => !rejected.has(draftKey(g)));
+    for (const merge of await pool(groups, async g => mergeDraft(g, await writeMerge(ai, g)))) {
+      if (merge.status === 'fulfilled') drafts.push(merge.value);
+      else fail(merge.reason);
+    }
+    if (!dryRun) await saveProposals(db, result.run_id, drafts);
+    result.proposals = drafts;
 
     if (!dryRun) {
       await db.prepare(
@@ -261,7 +232,7 @@ export async function runConsolidation(
          WHERE id=?`
       ).bind(
         Date.now(), result.memories_reviewed, result.memories_reviewed,
-        result.groups_processed, result.proposals.length, result.run_id
+        result.pairs_judged, result.proposals.length, result.run_id
       ).run();
     }
   } catch (err) {
@@ -277,7 +248,7 @@ export async function runConsolidation(
 }
 
 export const consolidationDetail = (r: ConsolidationResult) => ({
-  status: r.status, proposals: r.proposals.length, groups: r.groups_processed, groups_skipped: r.groups_skipped,
+  status: r.status, proposals: r.proposals.length, pairs: r.pairs_judged, failures: r.failures,
 });
 
 const draftKey = (sources: { id: string; updated_at: number }[]) =>

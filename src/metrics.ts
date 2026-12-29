@@ -44,7 +44,6 @@ export async function getMetrics(db: D1Database, days: number) {
     db.prepare(
       `SELECT COUNT(*) AS searches,
               SUM(json_array_length(detail, '$.ids') = 0) AS empty,
-              SUM(json_extract(detail, '$.degraded') IS NOT NULL) AS degraded,
               AVG(json_extract(detail, '$.top_score')) AS avg_top_score,
               SUM(EXISTS (SELECT 1 FROM events g WHERE g.op = 'get_memory' AND g.agent_id = r.agent_id
                             AND g.ts BETWEEN r.ts AND r.ts + ${FOLLOW_UP_MS}
@@ -72,7 +71,7 @@ export async function getMetrics(db: D1Database, days: number) {
     db.prepare(
       `SELECT SUM(superseded_by IS NULL) AS current, SUM(superseded_by IS NOT NULL) AS superseded,
               (SELECT COUNT(*) FROM memories_archive) AS archived,
-              SUM(id NOT IN (SELECT memory_id FROM memory_embeddings WHERE model = ?)) AS missing_vectors,
+              SUM(id NOT IN (SELECT memory_id FROM memory_embeddings WHERE model = ?)) AS awaiting_vectors,
               SUM(superseded_by IS NULL AND id NOT IN (
                 SELECT j.value FROM events e, json_each(e.detail, '$.ids') j
                 WHERE e.op IN ('recall_memories', 'start_session') AND e.ts >= ?)) AS not_recalled
@@ -113,7 +112,6 @@ export async function getMetrics(db: D1Database, days: number) {
       weak_opened: r.weak_opened ?? 0,
       helpful_rate: ratio(f.helpful ?? 0, f.total),
       feedback_count: f.total,
-      degraded_rate: ratio(r.degraded ?? 0, r.searches),
       avg_top_score: r.avg_top_score === null ? null : Math.round(r.avg_top_score * 1000) / 1000,
       recent_empty: misses,
     },
@@ -123,7 +121,7 @@ export async function getMetrics(db: D1Database, days: number) {
     },
     memories: {
       current: m.current ?? 0, superseded: m.superseded ?? 0, archived: m.archived,
-      missing_vectors: m.missing_vectors ?? 0, not_recalled: m.not_recalled ?? 0,
+      awaiting_vectors: m.awaiting_vectors ?? 0, not_recalled: m.not_recalled ?? 0,
       by_level: levels, by_importance: importance,
     },
     review: {

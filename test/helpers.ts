@@ -1,8 +1,11 @@
 import { getPlatformProxy } from 'wrangler';
-import { migrate } from '../eval/lib.js';
+import { loadEncoderFile, migrate } from '../eval/lib.js';
+import { Relation } from '../src/consolidate.js';
+import { encode } from '../src/encoder.js';
 
 export async function openDb() {
   const proxy = await getPlatformProxy<{ DB: D1Database }>({ configPath: 'test/wrangler.toml', persist: false });
+  loadEncoderFile();
   await migrate(proxy.env.DB);
   return { db: proxy.env.DB, dispose: proxy.dispose };
 }
@@ -14,21 +17,23 @@ export async function clear(db: D1Database) {
   );
 }
 
-/** Deterministic stand-in: texts sharing words get similar vectors. Real model quality is measured by `npm run eval`. */
-function embed(text: string): number[] {
-  const v = new Array<number>(256).fill(0);
-  for (const word of text.replace(/^.*?(text|query): /s, '').toLowerCase().match(/[a-z0-9]+/g) ?? []) {
-    let h = 7;
-    for (const ch of word) h = (h * 31 + ch.charCodeAt(0)) >>> 0;
-    v[h % 256]! += 1;
-  }
-  return v;
-}
-
-export function fakeAi(review: (prompt: string) => unknown = () => ({ merges: [], conflicts: [] })): Ai {
+/**
+ * Offline stand-in. Embeddings come from the in-worker encoder, so meaning still works; judgements and
+ * merge text are whatever the test says. Real model quality is measured by `npm run eval`.
+ */
+export function fakeAi(
+  relation: (older: string, newer: string) => Relation = () => 'related',
+  merge: unknown = { content: 'merged fact', summary: 'merged' }
+): Ai {
   return {
-    run: async (_model: string, input: any) =>
-      input.text ? { data: input.text.map(embed) } : { response: review(input.messages[0].content) },
+    run: async (_model: string, input: any) => {
+      if (input.text) return { data: input.text.map((t: string) => [...(encode(t.replace(/^title: none \| text: /, '')) ?? new Float32Array(768))]) };
+      if (input.questions) {
+        const choice = relation(input.state.older, input.state.newer);
+        return { answers: { relation: { choice, probabilities: { [choice]: 0.9 } } } };
+      }
+      return { response: merge };
+    },
   } as unknown as Ai;
 }
 

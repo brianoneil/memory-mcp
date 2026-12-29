@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, beforeEach, expect, test } from 'vitest';
-import { runConsolidation } from '../src/consolidate.js';
+import { Relation, runConsolidation } from '../src/consolidate.js';
 import { deleteMemory, getMemory, updateMemory } from '../src/db.js';
 import { embedMissing } from '../src/embed.js';
 import { applyProposal, listProposals, rejectProposal, undoProposal } from '../src/proposals.js';
@@ -25,14 +25,13 @@ const add = (id: string, o: { tags?: string[]; importance?: number; now: number;
   db.prepare(
     `INSERT INTO memories (id, agent_id, content, summary, tags, importance, metadata, created_at, updated_at, scope, scope_id)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-  ).bind(id, o.agent ?? 'agent', `same topic content ${id}`, `same topic summary ${id}`, JSON.stringify(o.tags ?? []), o.importance ?? 3,
+  ).bind(id, o.agent ?? 'agent', `the office coffee machine is on floor ${id}`, `office coffee machine floor ${id}`, JSON.stringify(o.tags ?? []), o.importance ?? 3,
     JSON.stringify(o.metadata ?? {}), o.now, o.now, o.scope ?? 'agent', o.scope_id ?? '').run();
 
-// Groups are ordered most-similar-first, so tests find numbers from the prompt instead of assuming them
-const numbers = (prompt: string, ...ids: string[]) =>
-  ids.map(id => Number(prompt.match(new RegExp(`\\[(\\d+)\\] \\([^)]*\\) same topic summary ${id}`))![1]));
-const mergeAB = fakeAi(p => ({ merges: [{ sources: numbers(p, 'a', 'b'), content: 'merged fact', summary: 'merged' }], conflicts: [] }));
-const conflictAB = fakeAi(p => ({ merges: [], conflicts: [{ pair: numbers(p, 'b', 'a'), reason: 'cannot both be true' }] }));
+const pairIs = (x: string, y: string, relation: Relation) => (older: string, newer: string): Relation =>
+  [older, newer].every(t => t.endsWith(`floor ${x}`) || t.endsWith(`floor ${y}`)) ? relation : 'related';
+const mergeAB = fakeAi(pairIs('a', 'b', 'duplicate'));
+const conflictAB = fakeAi(pairIs('a', 'b', 'conflict'));
 const memoryIds = async () =>
   (await db.prepare(`SELECT id FROM memories ORDER BY id`).all<{ id: string }>()).results.map(r => r.id);
 const propose = async (ai = mergeAB) => {
@@ -64,7 +63,7 @@ test('applying archives originals and keeps provenance', async () => {
   });
   expect(await memoryIds()).toEqual([r.merged_id, 'c'].sort());
   const [applied] = await listProposals(db, 'applied', null);
-  expect(applied!.originals.map(o => o.content).sort()).toEqual(['same topic content a', 'same topic content b']);
+  expect(applied!.originals.map(o => o.content).sort()).toEqual(['the office coffee machine is on floor a', 'the office coffee machine is on floor b']);
 });
 
 test('undo restores the originals exactly, including search', async () => {
@@ -75,9 +74,9 @@ test('undo restores the originals exactly, including search', async () => {
   expect([await getMemory(db, me, 'a'), await getMemory(db, me, 'b')]).toEqual(before);
   expect(await memoryIds()).toEqual(['a', 'b', 'c']);
   await embedMissing(db, mergeAB);
-  const search = async (query: string) => (await recall(db, mergeAB, { viewer: me, query, limit: 10 })).results.map(r => r.id);
-  expect((await search('same topic content')).sort()).toEqual(['a', 'b', 'c']);
-  expect(await search('merged fact')).toEqual([]);
+  const search = async (query: string) => (await recall(db, { viewer: me, query, limit: 10 })).results.map(r => r.id);
+  expect((await search('office coffee machine')).sort()).toEqual(['a', 'b', 'c']);
+  expect(await search('merged fact')).not.toContain((await listProposals(db, 'undone', null))[0]!.merged_id);
   expect((await undoProposal(db, p.id)).ok).toBe(false);
 });
 
@@ -85,13 +84,13 @@ test('undo refuses if the merged memory was edited', async () => {
   const p = await propose();
   const r = await applyProposal(db, p.id);
   if (!r.ok) throw new Error(r.error);
-  await updateMemory(db, mergeAB, me, r.merged_id!, { content: 'edited' });
+  await updateMemory(db, me, r.merged_id!, { content: 'edited' });
   expect((await undoProposal(db, p.id)).ok).toBe(false);
   expect((await getMemory(db, me, r.merged_id!))!.content).toBe('edited');
 });
 
 test.each([
-  ['edited', () => updateMemory(db, mergeAB, me, 'a', { content: 'newer' })],
+  ['edited', () => updateMemory(db, me, 'a', { content: 'newer' })],
   ['deleted', () => deleteMemory(db, me, 'a')],
 ])('will not apply when a source was %s', async (_name, change) => {
   const p = await propose();
@@ -118,25 +117,35 @@ test('rejecting keeps originals; pending sources are not proposed twice', async 
 
 test.each([
   ['no JSON', 'sorry'],
-  ['wrong shape (used to delete the whole group)', [{ foo: 1 }]],
-  ['blank content', { merges: [{ sources: [1, 2], content: ' ', summary: 's' }], conflicts: [] }],
-  ['one source', { merges: [{ sources: [1], content: 'c', summary: 's' }], conflicts: [] }],
-  ['unknown source', { merges: [{ sources: [1, 9], content: 'c', summary: 's' }], conflicts: [] }],
-  ['same memory merged and in conflict', { merges: [{ sources: [1, 2], content: 'c', summary: 's' }], conflicts: [{ pair: [2, 3], reason: '' }] }],
-])('bad AI output is skipped: %s', async (_name, response) => {
-  const r = await runConsolidation(db, fakeAi(() => response), 'agent', 'manual');
-  expect(r).toMatchObject({ status: 'completed', groups_skipped: 1, proposals: [] });
+  ['wrong shape', [{ foo: 1 }]],
+  ['blank content', { content: ' ', summary: 's' }],
+  ['missing summary', { content: 'c' }],
+])('bad merge text is dropped: %s', async (_name, text) => {
+  const r = await runConsolidation(db, fakeAi(pairIs('a', 'b', 'duplicate'), text), 'agent', 'manual');
+  expect(r).toMatchObject({ status: 'completed', failures: 1, proposals: [] });
   expect(await memoryIds()).toEqual(['a', 'b', 'c']);
 });
 
-test('a conflict retires the older fact, whatever order the AI gave, and can be undone', async () => {
+test('an unusable verdict is dropped', async () => {
+  const r = await runConsolidation(db, fakeAi(() => 'banana' as Relation), 'agent', 'manual');
+  expect(r).toMatchObject({ status: 'completed', pairs_judged: 3, failures: 3, proposals: [] });
+});
+
+test('three-way duplicates become one suggestion, and no memory is in two', async () => {
+  const all = await runConsolidation(db, fakeAi(() => 'duplicate'), 'agent', 'manual', true);
+  expect(all.proposals.map(p => p.sources.length)).toEqual([3]);
+  const conflicts = await runConsolidation(db, fakeAi(() => 'conflict'), 'agent', 'manual', true);
+  expect(conflicts.proposals).toHaveLength(1);
+});
+
+test('a conflict retires the older fact, and can be undone', async () => {
   const p = await propose(conflictAB);
-  expect(p).toMatchObject({ kind: 'supersede', reason: 'cannot both be true' });
+  expect(p).toMatchObject({ kind: 'supersede', reason: expect.stringContaining('90%') });
   expect(p.sources.map(s => s.id)).toEqual(['a', 'b']); // a is older
   expect(await applyProposal(db, p.id)).toEqual({ ok: true });
   expect((await applyProposal(db, p.id)).ok).toBe(false);
   expect((await getMemory(db, me, 'a'))!.superseded_by).toBe('b');
-  const visible = async () => (await recall(db, conflictAB, { viewer: me, limit: 10 })).results.map(r => r.id).sort();
+  const visible = async () => (await recall(db, { viewer: me, limit: 10 })).results.map(r => r.id).sort();
   expect(await visible()).toEqual(['b', 'c']);
   expect(await undoProposal(db, p.id)).toEqual({ ok: true });
   expect(await visible()).toEqual(['a', 'b', 'c']);
@@ -145,7 +154,7 @@ test('a conflict retires the older fact, whatever order the AI gave, and can be 
 test('a rejected suggestion does not come back until a memory changes', async () => {
   await rejectProposal(db, (await propose()).id);
   expect((await runConsolidation(db, mergeAB, 'agent', 'manual')).proposals).toEqual([]);
-  await updateMemory(db, mergeAB, me, 'a', { importance: 4 });
+  await updateMemory(db, me, 'a', { importance: 4 });
   expect((await runConsolidation(db, mergeAB, 'agent', 'manual')).proposals).toHaveLength(1);
 });
 
@@ -156,5 +165,5 @@ test('never groups memories from different agents or levels', async () => {
   await add('d', { now: 3, scope: 'project', scope_id: 'p1' });
   await add('e', { now: 4, agent: 'other' });
   const r = await runConsolidation(db, mergeAB, null, 'manual');
-  expect(r).toMatchObject({ memories_reviewed: 4, groups_processed: 0 });
+  expect(r).toMatchObject({ memories_reviewed: 4, pairs_judged: 0 });
 });
