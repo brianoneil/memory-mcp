@@ -1,10 +1,15 @@
 import { ulid } from 'ulid';
-import { Memory, MemoryRow, rowToMemory } from './types.js';
+import { Memory, MemoryRow, Scope, rowToMemory } from './types.js';
 
 export type ProposalStatus = 'pending' | 'applied' | 'rejected' | 'stale' | 'undone';
 
 export interface ProposalDraft {
+  /** 'merge' combines duplicates; 'supersede' retires sources[0] in favour of sources[1]. */
+  kind: 'merge' | 'supersede';
+  reason: string;
   agent_id: string;
+  scope: Scope;
+  scope_id: string;
   sources: { id: string; updated_at: number }[];
   content: string;
   summary: string;
@@ -32,13 +37,15 @@ type ProposalRow = Omit<Proposal, 'sources' | 'tags' | 'metadata'> & {
 };
 
 const MEMORY_COLUMNS =
-  'id, agent_id, content, summary, tags, importance, memory_class, metadata, created_at, updated_at';
+  'id, agent_id, content, summary, tags, importance, memory_class, metadata, created_at, updated_at, ' +
+  'scope, scope_id, source, valid_from, superseded_by, superseded_at';
 
-// True when every source still exists and is unedited since the AI read it.
+// True when every source still exists, is current, and is unedited since the AI read it.
 const SOURCES_UNCHANGED = `
   (SELECT COUNT(*) FROM json_each(consolidation_proposals.sources) s
      JOIN memories m ON m.id = json_extract(s.value, '$.id')
-                    AND m.updated_at = json_extract(s.value, '$.updated_at'))
+                    AND m.updated_at = json_extract(s.value, '$.updated_at')
+                    AND m.superseded_by IS NULL)
   = json_array_length(consolidation_proposals.sources)`;
 
 function rowToProposal(row: ProposalRow): Proposal {
@@ -65,11 +72,13 @@ export async function saveProposals(db: D1Database, runId: string, drafts: Propo
     drafts.map(d =>
       db.prepare(
         `INSERT INTO consolidation_proposals
-           (id, run_id, agent_id, sources, content, summary, tags, importance, metadata, memory_created_at, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+           (id, run_id, agent_id, sources, content, summary, tags, importance, metadata, memory_created_at, created_at,
+            kind, reason, scope, scope_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       ).bind(
         ulid(), runId, d.agent_id, JSON.stringify(d.sources), d.content, d.summary,
-        JSON.stringify(d.tags), d.importance, JSON.stringify(d.metadata), d.memory_created_at, now
+        JSON.stringify(d.tags), d.importance, JSON.stringify(d.metadata), d.memory_created_at, now,
+        d.kind, d.reason, d.scope, d.scope_id
       )
     )
   );
@@ -106,7 +115,7 @@ export async function listProposals(
 
   const originals = await db.batch<MemoryRow>(
     results.map(p =>
-      status === 'applied'
+      status === 'applied' && p.kind === 'merge'
         ? db.prepare(`SELECT ${MEMORY_COLUMNS} FROM memories_archive WHERE proposal_id = ?`).bind(p.id)
         : db.prepare(
             `SELECT ${MEMORY_COLUMNS} FROM memories
@@ -126,6 +135,24 @@ export async function listProposals(
  * so a concurrent edit or double-click cannot lose or duplicate anything.
  */
 export async function applyProposal(db: D1Database, id: string): Promise<ResolveResult> {
+  const kind = (await getProposal(db, id))?.kind;
+  if (kind === 'supersede') {
+    const [claim] = await db.batch([
+      db.prepare(
+        `UPDATE consolidation_proposals SET status = 'applied', resolved_at = ?
+         WHERE id = ? AND status = 'pending' AND ${SOURCES_UNCHANGED}`
+      ).bind(Date.now(), id),
+      // Harmless if the claim lost: it can only repeat what an earlier apply already did
+      db.prepare(
+        `UPDATE memories SET (superseded_by, superseded_at) = (
+           SELECT json_extract(sources, '$[1].id'), resolved_at FROM consolidation_proposals WHERE id = ?)
+         WHERE superseded_by IS NULL AND id = (
+           SELECT json_extract(sources, '$[0].id') FROM consolidation_proposals WHERE id = ? AND status = 'applied')`
+      ).bind(id, id),
+    ]);
+    return claim?.meta.changes ? { ok: true } : explainFailure(db, id);
+  }
+
   const mergedId = ulid();
   const now = Date.now();
   const claimed = `EXISTS (SELECT 1 FROM consolidation_proposals WHERE id = ? AND merged_id = ?)`;
@@ -144,12 +171,15 @@ export async function applyProposal(db: D1Database, id: string): Promise<Resolve
     db.prepare(`DELETE FROM memories WHERE id IN (${sourceIds}) AND ${claimed}`).bind(id, id, mergedId),
     db.prepare(
       `INSERT INTO memories (${MEMORY_COLUMNS})
-       SELECT merged_id, agent_id, content, summary, tags, importance, 'long_term', metadata, memory_created_at, resolved_at
+       SELECT merged_id, agent_id, content, summary, tags, importance, 'long_term', metadata, memory_created_at, resolved_at,
+              scope, scope_id, 'consolidated', NULL, NULL, NULL
        FROM consolidation_proposals WHERE id = ? AND merged_id = ?`
     ).bind(id, mergedId),
   ]);
-  if (claim?.meta.changes) return { ok: true, merged_id: mergedId };
+  return claim?.meta.changes ? { ok: true, merged_id: mergedId } : explainFailure(db, id);
+}
 
+async function explainFailure(db: D1Database, id: string): Promise<ResolveResult> {
   await markStaleProposals(db);
   const proposal = await getProposal(db, id);
   if (!proposal) return { ok: false, error: 'Proposal not found' };
@@ -171,8 +201,25 @@ export async function rejectProposal(db: D1Database, id: string): Promise<Resolv
   return result.meta.changes ? { ok: true } : { ok: false, error: 'No pending proposal with that ID' };
 }
 
-/** Restore the originals and remove the merged memory, unless it has been changed since. */
+/** Reverse an applied proposal, unless what it produced has been changed since. */
 export async function undoProposal(db: D1Database, id: string): Promise<ResolveResult> {
+  if ((await getProposal(db, id))?.kind === 'supersede') {
+    const [claim] = await db.batch([
+      db.prepare(
+        `UPDATE consolidation_proposals SET status = 'undone'
+         WHERE id = ? AND status = 'applied' AND EXISTS (
+           SELECT 1 FROM memories m WHERE m.id = json_extract(sources, '$[0].id')
+             AND m.superseded_by = json_extract(sources, '$[1].id'))`
+      ).bind(id),
+      db.prepare(
+        `UPDATE memories SET superseded_by = NULL, superseded_at = NULL
+         WHERE id = (SELECT json_extract(sources, '$[0].id') FROM consolidation_proposals WHERE id = ? AND status = 'undone')
+           AND superseded_by = (SELECT json_extract(sources, '$[1].id') FROM consolidation_proposals WHERE id = ?)`
+      ).bind(id, id),
+    ]);
+    return claim?.meta.changes ? { ok: true } : { ok: false, error: 'Cannot undo: not applied, or the memory has since changed' };
+  }
+
   const now = Date.now();
   const undone = `EXISTS (SELECT 1 FROM consolidation_proposals WHERE id = ? AND status = 'undone')`;
 
@@ -181,7 +228,8 @@ export async function undoProposal(db: D1Database, id: string): Promise<ResolveR
       `UPDATE consolidation_proposals SET status = 'undone'
        WHERE id = ? AND status = 'applied' AND EXISTS (
          SELECT 1 FROM memories m
-         WHERE m.id = consolidation_proposals.merged_id AND m.updated_at = consolidation_proposals.resolved_at)`
+         WHERE m.id = consolidation_proposals.merged_id AND m.updated_at = consolidation_proposals.resolved_at
+           AND m.superseded_by IS NULL)`
     ).bind(id),
     db.prepare(
       `INSERT INTO memories (${MEMORY_COLUMNS})

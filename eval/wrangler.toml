@@ -1,0 +1,17 @@
+# Used only by the eval: throwaway local D1, real Workers AI.
+name = "memory-mcp-eval"
+compatibility_date = "2025-08-01"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "eval"
+database_id = "eval"
+
+[[d1_databases]]
+binding = "BASELINE_DB"
+database_name = "eval-baseline"
+database_id = "eval-baseline"
+
+[ai]
+binding = "AI"
+remote = true

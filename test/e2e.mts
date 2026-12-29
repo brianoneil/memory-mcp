@@ -1,0 +1,135 @@
+// End-to-end check of a running server with the real AI models. Uses throwaway agents and deletes them afterwards.
+//   npx tsx test/e2e.mts https://your-worker.workers.dev path/to/admin-key-file [--keep]
+import { readFileSync } from 'node:fs';
+
+const [base, keyFile, keep] = process.argv.slice(2);
+if (!base || !keyFile) throw new Error('usage: e2e.mts <url> <admin key file> [--keep]');
+const admin = readFileSync(keyFile, 'utf8').trim();
+const run = Date.now().toString(36);
+const [ANN, BOB] = [`e2e-ann-${run}`, `e2e-bob-${run}`];
+const project = `e2e-project-${run}`;
+
+let failed = 0;
+const check = (label: string, ok: boolean, got?: unknown) => {
+  if (!ok) failed++;
+  console.log(`${ok ? 'ok  ' : 'FAIL'} ${label}${ok ? '' : ` — got ${JSON.stringify(got)}`}`);
+};
+async function rest(method: string, path: string, body?: unknown, key = admin) {
+  const r = await fetch(base + path, {
+    method, headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  return { status: r.status, data: (await r.json()) as any };
+}
+const times: Record<string, number[]> = {};
+async function call(key: string, name: string, args: object = {}): Promise<any> {
+  const t = performance.now();
+  const r = await fetch(`${base}/mcp`, {
+    method: 'POST', headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }),
+  });
+  const text = await r.text();
+  (times[name] ??= []).push(performance.now() - t);
+  const reply = JSON.parse(text.match(/^data: (.*)$/m)?.[1] ?? text);
+  return JSON.parse(reply.result.content[0].text);
+}
+const store = (key: string, content: string, extra: object = {}) =>
+  call(key, 'store_memory', { content, summary: content, source: 'user_stated', ...extra });
+const ask = async (key: string, query: string, extra: object = {}): Promise<string[]> =>
+  (await call(key, 'recall_memories', { query, limit: 5, ...extra })).results.map((m: any) => m.summary);
+
+const annKey = (await rest('POST', '/api/keys', { agent_id: ANN, can_share: true })).data;
+const bobKey = (await rest('POST', '/api/keys', { agent_id: BOB })).data;
+const [ann, bob] = [annKey.key, bobKey.key];
+try {
+  // Importance: trivia must be findable among critical memories
+  await store(ann, 'Robin prefers dark mode in every app.', { importance: 1, tags: ['ui'] });
+  await store(ann, 'Robin is severely allergic to peanuts.', { importance: 5, tags: ['health'] });
+  await store(ann, 'The checkout-flow test is flaky because of the webhook simulator.', { importance: 2 });
+  await store(ann, 'Production deploys need approval from the platform team.', { importance: 5 });
+  await store(ann, 'Customer emails must be masked in logs.', { importance: 4 });
+  check('level 1 answer beats level 5 distractors', (await ask(ann, 'what theme do they like?'))[0]?.includes('dark mode') ?? false);
+  check('paraphrase', (await ask(ann, 'any food I should avoid ordering for Robin?'))[0]?.includes('peanuts') ?? false);
+  check('hyphenated keyword', (await ask(ann, 'checkout-flow'))[0]?.includes('flaky') ?? false);
+  const near = await call(ann, 'recall_memories', { query: 'what food is dangerous?' });
+  check('allergy is never silently missed', [...near.results, ...(near.weak_matches ?? [])].some((m: any) => m.summary.includes('peanuts')), near);
+  const unknown = await ask(ann, 'terraform state bucket');
+  check('unknown topic returns nothing', unknown.length === 0, unknown);
+
+  // Visibility
+  await store(ann, 'The office is closed on Fridays in August.', { scope: 'shared', importance: 4 });
+  await store(ann, 'This project targets Node 22.', { scope: 'project', project, importance: 4 });
+  await store(ann, 'Right now we are only discussing the invoice bug.', { scope: 'session', session_id: 's1' });
+  check('shared: other agents see it', (await ask(bob, 'when is the office closed')).length === 1);
+  check('project: hidden without the project', (await ask(bob, 'which node version')).length === 0);
+  check('project: visible inside it', (await ask(bob, 'which node version', { project })).length === 1);
+  check('session: visible inside it', (await ask(ann, 'invoice bug', { session_id: 's1' })).some(t => t.includes('invoice')));
+  check('session: hidden from other sessions', !(await ask(ann, 'invoice bug', { session_id: 's2' })).some(t => t.includes('invoice')));
+  check('private: hidden from other agents', (await ask(bob, 'peanut allergy')).length === 0);
+  check('unprivileged key cannot share', 'error' in (await store(bob, 'x', { scope: 'shared' })));
+
+  // Facts that change
+  const boston = await store(ann, 'Robin lives in Boston.', { importance: 4 });
+  const denver = await store(ann, 'Robin moved to Denver.', { importance: 4 });
+  check('changed fact is flagged on store', denver.similar?.some((s: any) => s.id === boston.id) ?? false, denver);
+  await call(ann, 'supersede_memory', { old_id: boston.id, new_id: denver.id });
+  const home = await ask(ann, 'where does Robin live?');
+  check('only the current fact is recalled', home[0]?.includes('Denver') === true && !home.some(h => h.includes('Boston')), home);
+  check('exact duplicate is refused', (await store(ann, 'Robin moved to Denver.')).duplicate === true);
+
+  // Working state and session start
+  await call(ann, 'update_working_state', { session_id: 's1', content: 'Halfway through fixing the invoice bug', summary: 'Fixing invoice bug' });
+  await call(ann, 'update_working_state', { session_id: 's2', content: 'Drafting release notes', summary: 'Release notes' });
+  const s = await call(ann, 'start_session', { session_id: 's3', project, task: 'Ship a release to production' });
+  check('session start: both working states', s.working_state.length === 2, s.working_state);
+  check('session start: task-relevant memory', s.relevant.some((m: any) => m.summary.includes('approval')), s.relevant);
+  check('session start: only important essentials', s.essentials.every((m: any) => m.importance >= 4) && s.essentials.length >= 3, s.essentials);
+
+  // Consolidation with the real model
+  await store(ann, 'Robin likes dark themes and has them on in all applications.', { importance: 2 });
+  await store(ann, 'Standup is at 9:15 on Tuesdays.');
+  await store(ann, 'Standup is at 10:30 on Tuesdays.');
+  const before = (await rest('GET', `/api/memories?agent_id=${ANN}`)).data.length;
+  const found = await call(ann, 'consolidate_memories');
+  check('consolidation ran cleanly', found.status === 'completed' && found.ai_errors.length === 0, found.ai_errors);
+  check('consolidation changed nothing by itself', (await rest('GET', `/api/memories?agent_id=${ANN}`)).data.length === before);
+  const pending = (await rest('GET', `/api/proposals?agent_id=${ANN}`)).data;
+  const merge = pending.find((p: any) => p.kind === 'merge' && p.originals.every((o: any) => /dark/.test(o.summary)));
+  const conflict = pending.find((p: any) => p.kind === 'supersede' && p.originals.every((o: any) => /Standup/.test(o.summary)));
+  check('found the duplicate', !!merge, pending.map((p: any) => [p.kind, p.summary]));
+  check('found the contradiction', !!conflict, pending.map((p: any) => [p.kind, p.summary]));
+  check('agent cannot approve', (await rest('POST', `/api/proposals/${merge?.id}/apply`, {}, ann)).status === 403);
+  if (keep !== '--keep') {
+    for (const p of [merge, conflict].filter(Boolean)) {
+      check(`approve ${p.kind}`, (await rest('POST', `/api/proposals/${p.id}/apply`)).data.ok);
+      check(`undo ${p.kind}`, (await rest('POST', `/api/proposals/${p.id}/undo`)).data.ok);
+    }
+    check('undo restored everything', (await rest('GET', `/api/memories?agent_id=${ANN}`)).data.length === before);
+  }
+
+  // Metrics
+  const r = await call(ann, 'recall_memories', { query: 'who approves deploys' });
+  await call(ann, 'get_memory', { id: r.results[0].id });
+  await call(ann, 'recall_feedback', { recall_id: r.recall_id, helpful: true });
+  await new Promise(done => setTimeout(done, 1500)); // metrics are written after the reply
+  const m = (await rest('GET', '/api/metrics?days=1')).data;
+  check('metrics: searches, opens and feedback counted', m.recall.searches >= 10 && m.recall.opened_rate > 0 && m.recall.feedback_count >= 1, m.recall);
+  check('metrics: no missing vectors, no degraded searches', m.memories.missing_vectors === 0 && m.recall.degraded_rate === 0, [m.memories, m.recall]);
+  check('metrics: writes counted', m.writes.stored >= 12 && m.writes.duplicates_blocked >= 1 && m.writes.similar_flagged >= 1, m.writes);
+} finally {
+  if (keep !== '--keep') {
+    for (const agent of [ANN, BOB]) {
+      for (const x of (await rest('GET', `/api/memories?agent_id=${agent}&limit=200`)).data) await rest('DELETE', `/api/memory/${x.id}`);
+    }
+    for (const k of [annKey, bobKey]) await rest('DELETE', `/api/keys/${k.id}`);
+    check('cleaned up', (await rest('GET', `/api/memories?agent_id=${ANN}`)).data.length === 0);
+    check('revoked key stops working', (await rest('POST', '/mcp', {}, ann)).status === 401);
+  }
+}
+console.log('\nround trip, ms:');
+for (const [name, t] of Object.entries(times)) {
+  t.sort((a, b) => a - b);
+  console.log(`  ${name.padEnd(22)} n=${String(t.length).padEnd(3)} median ${Math.round(t[Math.floor(t.length / 2)]!)}  max ${Math.round(t.at(-1)!)}`);
+}
+console.log(failed ? `\n${failed} FAILED` : '\nall passed');
+process.exit(failed ? 1 : 0);

@@ -4,3 +4,4 @@ dist/
 *.local
 .dev.vars
 backups/
+eval/.cache/

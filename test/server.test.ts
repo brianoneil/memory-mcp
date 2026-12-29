@@ -1,0 +1,338 @@
+// Drives the real worker entry point over HTTP and MCP, with a real local D1.
+import { afterAll, beforeAll, beforeEach, describe, expect, test } from 'vitest';
+import worker from '../src/index.js';
+import { Env } from '../src/types.js';
+import { brokenAi, clear, fakeAi, openDb } from './helpers.js';
+
+let env: Env;
+let dispose: () => Promise<void>;
+beforeAll(async () => {
+  const opened = await openDb();
+  dispose = opened.dispose;
+  env = { DB: opened.db, API_KEY: 'admin-key', AI: fakeAi() };
+});
+afterAll(() => dispose());
+beforeEach(async () => { await clear(env.DB); env.AI = fakeAi(); });
+
+async function http(method: string, path: string, body?: unknown, key: string | null = 'admin-key') {
+  const pending: Promise<unknown>[] = [];
+  const ctx = { waitUntil: (p: Promise<unknown>) => pending.push(p), passThroughOnException() {} } as unknown as ExecutionContext;
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (key) headers.Authorization = `Bearer ${key}`;
+  const req = new Request(`http://test${path}`, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
+  const res = await worker.fetch!(req as any, env, ctx);
+  const text = await res.text();
+  await Promise.all(pending);
+  return { status: res.status, text, json: () => JSON.parse(text.startsWith('event:') ? text.match(/^data: (.*)$/m)![1]! : text) };
+}
+
+async function rpc(key: string, method: string, params: object) {
+  return (await http('POST', '/mcp', { jsonrpc: '2.0', id: 1, method, params }, key)).json();
+}
+
+/** Calls a tool; throws the tool's error message if it failed. */
+async function call(key: string, name: string, args: object = {}): Promise<any> {
+  const r = await rpc(key, 'tools/call', { name, arguments: args });
+  if (r.error) throw new Error(r.error.message);
+  const text = r.result.content[0].text;
+  let data: any;
+  try { data = JSON.parse(text); } catch { throw new Error(text); }
+  if (r.result.isError) throw new Error(data.error);
+  return data;
+}
+
+const newKey = async (agent_id: string, can_share = false): Promise<string> =>
+  (await http('POST', '/api/keys', { agent_id, can_share })).json().key;
+const store = (key: string, content: string, extra: object = {}) => call(key, 'store_memory', { content, summary: content, ...extra });
+const find = async (key: string, query: string, extra: object = {}): Promise<string[]> =>
+  (await call(key, 'recall_memories', { query, ...extra })).results.map((r: any) => r.summary);
+
+describe('access', () => {
+  test('rejects missing, wrong and revoked keys', async () => {
+    const key = await newKey('ann');
+    expect((await http('GET', '/api/stats', undefined, null)).status).toBe(401);
+    expect((await http('POST', '/mcp', {}, 'nope')).status).toBe(401);
+    await store(key, 'works before revoking');
+    const [{ id }] = (await http('GET', '/api/keys')).json();
+    await http('DELETE', `/api/keys/${id}`);
+    expect((await http('POST', '/mcp', {}, key)).status).toBe(401);
+  });
+
+  test('an empty admin secret does not let anyone in', async () => {
+    const saved = env.API_KEY;
+    env.API_KEY = '';
+    expect((await http('GET', '/api/stats', undefined, '')).status).toBe(401);
+    env.API_KEY = undefined as unknown as string;
+    expect((await http('GET', '/api/stats', undefined, 'undefined')).status).toBe(401);
+    env.API_KEY = saved;
+  });
+
+  test('keys are stored only as hashes', async () => {
+    const key = await newKey('ann');
+    const rows = JSON.stringify((await env.DB.prepare('SELECT * FROM agent_keys').all()).results);
+    expect(rows).not.toContain(key);
+    expect((await http('GET', '/api/keys')).text).not.toContain('key_hash');
+  });
+
+  test('an agent key cannot use the REST API, act as someone else, or approve changes', async () => {
+    const key = await newKey('ann');
+    for (const [m, p] of [['GET', '/api/memories'], ['POST', '/api/keys'], ['POST', '/api/proposals/x/apply']] as const) {
+      expect((await http(m, p, m === 'POST' ? {} : undefined, key)).status).toBe(403);
+    }
+    await expect(store(key, 'x', { agent_id: 'bob' })).rejects.toThrow('cannot act as "bob"');
+    await expect(call(key, 'recall_memories', { cross_agent: true })).rejects.toThrow('admin key');
+    const tools = (await rpc(key, 'tools/list', {})).result.tools.map((t: any) => t.name);
+    expect(tools).toContain('start_session');
+    expect(tools).not.toContain('list_agents');
+  });
+
+  test("an agent cannot read, edit, retire or delete another agent's private memory", async () => {
+    const [ann, bob] = [await newKey('ann'), await newKey('bob')];
+    const { id } = await store(ann, 'ann keeps a private diary');
+    const mine = await store(bob, 'bob owns this');
+    await Promise.all([
+      call(bob, 'get_memory', { id }), call(bob, 'update_memory', { id, content: 'hacked' }), call(bob, 'delete_memory', { id }),
+      call(bob, 'supersede_memory', { old_id: id, new_id: mine.id }), store(bob, 'takeover', { supersedes: [id] }),
+    ].map(attempt => expect(attempt).rejects.toThrow(/not found/i)));
+    expect((await call(ann, 'get_memory', { id })).content).toBe('ann keeps a private diary');
+  });
+});
+
+describe('levels: who can see a memory', () => {
+  test('each level reaches exactly the right agents', async () => {
+    const [ann, bob] = [await newKey('ann', true), await newKey('bob')];
+    await store(ann, 'zebra shared fact', { scope: 'shared' });
+    await store(ann, 'zebra project fact', { scope: 'project', project: 'apollo' });
+    await store(ann, 'zebra agent fact', { scope: 'agent' });
+    await store(ann, 'zebra session fact', { scope: 'session', session_id: 's1' });
+    const sees = async (key: string, ctx: object) =>
+      (await find(key, 'zebra fact', ctx)).map(s => s.split(' ')[1]).sort();
+
+    expect(await sees(ann, {})).toEqual(['agent', 'shared']);
+    expect(await sees(ann, { project: 'apollo', session_id: 's1' })).toEqual(['agent', 'project', 'session', 'shared']);
+    expect(await sees(ann, { session_id: 's2' })).toEqual(['agent', 'shared']);
+    expect(await sees(bob, {})).toEqual(['shared']);
+    expect(await sees(bob, { project: 'apollo', session_id: 's1' })).toEqual(['project', 'shared']);
+    expect(await sees(bob, { project: 'gemini' })).toEqual(['shared']);
+    expect(await sees('admin-key', { agent_id: 'bob', cross_agent: true })).toHaveLength(4);
+  });
+
+  test('writing shared or project memories needs permission, and only the author can change them', async () => {
+    const [ann, bob] = [await newKey('ann', true), await newKey('bob')];
+    await expect(store(bob, 'x', { scope: 'shared' })).rejects.toThrow('cannot write shared');
+    await expect(store(bob, 'x', { scope: 'project', project: 'p' })).rejects.toThrow('cannot write project');
+    const { id } = await store(ann, 'shared truth', { scope: 'shared' });
+    expect((await call(bob, 'get_memory', { id })).agent_id).toBe('ann');
+    await expect(call(bob, 'update_memory', { id, content: 'lies' })).rejects.toThrow('Only the agent that wrote');
+    await expect(call(bob, 'delete_memory', { id })).rejects.toThrow('Only the agent that wrote');
+  });
+
+  test('project and session levels need their ID', async () => {
+    const ann = await newKey('ann', true);
+    await expect(store(ann, 'x', { scope: 'project' })).rejects.toThrow('needs a project');
+    await expect(store(ann, 'x', { scope: 'session' })).rejects.toThrow('needs a session_id');
+  });
+
+  test('a narrow memory cannot retire a widely shared one', async () => {
+    const ann = await newKey('ann', true);
+    const { id } = await store(ann, 'office wifi is Heron', { scope: 'shared' });
+    await expect(store(ann, 'office wifi is Egret', { supersedes: [id] })).rejects.toThrow('others would lose the fact');
+    const narrow = await store(ann, 'office wifi is Egret');
+    await expect(call(ann, 'supersede_memory', { old_id: id, new_id: narrow.id })).rejects.toThrow('others would lose the fact');
+  });
+});
+
+describe('levels: importance', () => {
+  test('every level 1-5 can be stored, filtered and updated; others are refused', async () => {
+    const ann = await newKey('ann');
+    for (const importance of [1, 2, 3, 4, 5]) await store(ann, `walrus note number${importance}`, { importance });
+    for (const min of [1, 2, 3, 4, 5]) {
+      const r = await call(ann, 'recall_memories', { query: 'walrus note', min_importance: min });
+      expect(r.results.map((m: any) => m.importance).sort()).toEqual([1, 2, 3, 4, 5].filter(i => i >= min));
+    }
+    for (const importance of [0, 6, 2.5]) await expect(store(ann, 'bad', { importance })).rejects.toThrow();
+  });
+
+  test('importance breaks ties but never beats relevance', async () => {
+    const ann = await newKey('ann');
+    await store(ann, 'penguin colony count alpha', { importance: 2 });
+    await store(ann, 'penguin colony count beta', { importance: 5 });
+    await store(ann, 'quarterly revenue forecast spreadsheet', { importance: 5 });
+    expect((await find(ann, 'penguin colony count'))[0]).toContain('beta');
+    expect((await find(ann, 'penguin colony count alpha'))[0]).toContain('alpha');
+    expect(await find(ann, 'penguin colony count')).not.toContain('quarterly revenue forecast spreadsheet');
+  });
+
+  test('sessions start with importance 4 and 5 only', async () => {
+    const ann = await newKey('ann');
+    for (const importance of [1, 2, 3, 4, 5]) await store(ann, `fact at level ${importance} ${'abcde'[importance - 1]}`, { importance });
+    const s = await call(ann, 'start_session');
+    expect(s.essentials.map((m: any) => m.importance)).toEqual([5, 4]);
+  });
+});
+
+describe('search', () => {
+  test('punctuation, operators and hyphens are safe', async () => {
+    const ann = await newKey('ann');
+    await store(ann, 'User prefers dark mode');
+    for (const q of ['dark-mode', 'what about dark mode?', '"dark" AND (mode', 'content:dark*', 'NEAR(dark mode)']) {
+      expect(await find(ann, q), q).toEqual(['User prefers dark mode']);
+    }
+    await find(ann, "x'; DROP TABLE memories;--");
+    for (const q of ['???', '-', '日本語']) expect(await find(ann, q), q).toEqual([]);
+  });
+
+  test('nothing relevant returns nothing', async () => {
+    const ann = await newKey('ann');
+    await store(ann, 'likes tea', { importance: 5 });
+    expect(await find(ann, 'kubernetes cluster version')).toEqual([]);
+  });
+
+  test('a near miss is offered separately and labelled, never as a confident result', async () => {
+    const ann = await newKey('ann');
+    await store(ann, 'allergy peanuts severe epipen carries always hospital emergency contact doctor clinic');
+    const r = await call(ann, 'recall_memories', { query: 'peanuts lunch menu restaurant booking tonight table window' });
+    expect(r.results).toEqual([]);
+    expect(r.weak_matches).toHaveLength(1);
+    await call(ann, 'get_memory', { id: r.weak_matches[0].id });
+    expect((await http('GET', '/api/metrics')).json().recall).toMatchObject({ empty_rate: 1, weak_opened: 1 });
+  });
+
+  test('tags match whole tags only', async () => {
+    const ann = await newKey('ann');
+    await store(ann, 'owl one', { tags: ['work', 'a"b'] });
+    await store(ann, 'owl two', { tags: ['workout'] });
+    expect(await find(ann, 'owl', { tags: ['work'] })).toEqual(['owl one']);
+    expect(await find(ann, 'owl', { tags: ['a"b'] })).toEqual(['owl one']);
+  });
+
+  test('an edited memory is found by its new text, not its old text', async () => {
+    const ann = await newKey('ann');
+    const { id } = await store(ann, 'favourite fruit mango');
+    await call(ann, 'update_memory', { id, content: 'favourite vegetable carrot', summary: 'favourite vegetable carrot' });
+    expect(await find(ann, 'carrot')).toHaveLength(1);
+    expect(await find(ann, 'mango')).toEqual([]);
+  });
+
+  test('an AI outage loses nothing: writes succeed, search falls back, and maintenance repairs', async () => {
+    const ann = await newKey('ann');
+    env.AI = brokenAi;
+    await store(ann, 'pelican migration dates');
+    const r = await call(ann, 'recall_memories', { query: 'pelican?' });
+    expect(r.results).toHaveLength(1);
+    expect(r.warning).toContain('keyword');
+    expect((await http('GET', '/api/metrics')).json().memories.missing_vectors).toBe(1);
+    env.AI = fakeAi();
+    await worker.scheduled!({} as ScheduledController, env, {} as ExecutionContext);
+    const m = (await http('GET', '/api/metrics')).json();
+    expect(m.memories.missing_vectors).toBe(0);
+    expect(m.recall.degraded_rate).toBe(1);
+  });
+});
+
+describe('facts that change', () => {
+  test('superseding hides the old fact but keeps its history', async () => {
+    const ann = await newKey('ann');
+    const old = await store(ann, 'Sam lives in Boston');
+    const next = await store(ann, 'Sam lives in Denver');
+    expect(next.similar[0].id).toBe(old.id);
+    await call(ann, 'supersede_memory', { old_id: old.id, new_id: next.id });
+    expect(await find(ann, 'where Sam lives')).toEqual(['Sam lives in Denver']);
+    expect(await find(ann, 'where Sam lives', { include_history: true })).toHaveLength(2);
+    expect((await call(ann, 'get_memory', { id: next.id })).supersedes).toEqual([{ id: old.id, summary: 'Sam lives in Boston' }]);
+    await expect(call(ann, 'supersede_memory', { old_id: old.id, new_id: next.id })).rejects.toThrow('Already superseded');
+    await expect(call(ann, 'supersede_memory', { old_id: next.id, new_id: old.id })).rejects.toThrow('itself outdated');
+  });
+
+  test('a bad ID in supersedes stores nothing', async () => {
+    const ann = await newKey('ann');
+    await expect(store(ann, 'new fact', { supersedes: ['missing'] })).rejects.toThrow('not found');
+    expect((await http('GET', '/api/memories')).json()).toEqual([]);
+  });
+
+  test('exact duplicates are not stored twice, but a retired fact can become true again', async () => {
+    const ann = await newKey('ann');
+    const a = await store(ann, 'Lives in Boston');
+    expect(await store(ann, ' lives in boston ')).toEqual({ id: a.id, stored: false, duplicate: true });
+    await store(ann, 'Lives in Denver', { supersedes: [a.id] });
+    expect((await store(ann, 'Lives in Boston')).stored).toBe(true);
+  });
+});
+
+describe('working state', () => {
+  const save = (key: string, text: string, extra = {}) => call(key, 'update_working_state', { content: text, summary: text, ...extra });
+
+  test('parallel sessions do not overwrite each other, and a new session sees them', async () => {
+    const ann = await newKey('ann');
+    await Promise.all([save(ann, 'fixing login', { session_id: 's1' }), save(ann, 'writing docs', { session_id: 's2' })]);
+    expect((await save(ann, 'login fixed', { session_id: 's1' })).replaced).toBe(1);
+    const s = await call(ann, 'start_session', { session_id: 's3' });
+    expect(s.working_state.map((w: any) => w.content).sort()).toEqual(['login fixed', 'writing docs']);
+  });
+
+  test('concurrent updates to one slot leave exactly one', async () => {
+    const ann = await newKey('ann');
+    await Promise.all(['one', 'two', 'three', 'four'].map(t => save(ann, t)));
+    expect((await call(ann, 'start_session')).working_state).toHaveLength(1);
+  });
+
+  test('never touches long-term memories', async () => {
+    const ann = await newKey('ann');
+    await store(ann, 'keep me');
+    await save(ann, 'busy');
+    expect(await find(ann, 'keep me')).toEqual(['keep me']);
+  });
+});
+
+describe('metrics', () => {
+  test('reports search quality, writes, errors and latency', async () => {
+    const ann = await newKey('ann');
+    const { id } = await store(ann, 'heron nesting season');
+    await store(ann, 'heron nesting season');
+    const hit = await call(ann, 'recall_memories', { query: 'heron nesting' });
+    await call(ann, 'recall_memories', { query: 'submarine cable' });
+    await call(ann, 'get_memory', { id });
+    await call(ann, 'recall_feedback', { recall_id: hit.recall_id, helpful: true });
+    await call(ann, 'get_memory', { id: 'missing' }).catch(() => {});
+    const v2 = await store(ann, 'heron nesting season is spring', { supersedes: [id] });
+    const v3 = await store(ann, 'heron nesting season is summer');
+    await call(ann, 'supersede_memory', { old_id: v2.id, new_id: v3.id });
+    const m = (await http('GET', '/api/metrics?days=1')).json();
+    expect(m.recall).toMatchObject({ searches: 2, empty_rate: 0.5, opened_rate: 1, helpful_rate: 1, degraded_rate: 0 });
+    expect(m.recall.recent_empty.map((q: any) => q.query)).toEqual(['submarine cable']);
+    expect(m.writes).toMatchObject({ stored: 3, duplicates_blocked: 1, superseded: 2 });
+    expect(m.memories).toMatchObject({ current: 1, superseded: 2, not_recalled: 1, missing_vectors: 0 });
+    const get = m.operations.find((o: any) => o.op === 'get_memory');
+    expect(get).toMatchObject({ count: 2, error_rate: 0.5 });
+    expect(get.p50_ms).toBeTypeOf('number');
+  });
+
+  test('an empty database reports cleanly', async () => {
+    const r = await http('GET', '/api/metrics');
+    expect(r.status).toBe(200);
+    expect(r.json()).toMatchObject({ recall: { searches: 0, empty_rate: null }, memories: { current: 0 } });
+  });
+
+  test('internal errors are recorded but their details are not sent to agents', async () => {
+    const ann = await newKey('ann');
+    const real = env.DB;
+    env.DB = new Proxy(real, {
+      get: (t, k) => k === 'prepare'
+        ? (sql: string) => { if (sql.includes('lower(trim(content))')) throw new Error('secret table name'); return t.prepare(sql); }
+        : (t as any)[k].bind(t),
+    });
+    await expect(store(ann, 'x')).rejects.toThrow(/^Internal error/);
+    env.DB = real;
+    const { results } = await real.prepare(`SELECT detail FROM events WHERE ok = 0`).all<{ detail: string }>();
+    expect(results[0]!.detail).toContain('secret table name');
+  });
+});
+
+test('dashboard script and expressions are valid JavaScript', async () => {
+  const { text } = await http('GET', '/', undefined, null);
+  const script = [...text.matchAll(/<script>([\s\S]*?)<\/script>/g)].at(-1)![1]!;
+  expect(() => new Function(script)).not.toThrow();
+  for (const [, attr, code] of text.matchAll(/\s(x-text|x-show|:key|:class|:style|:title|:disabled|@click|@change)="([^"]*)"/g)) {
+    expect(() => new Function(attr!.startsWith('@') ? code! : `return (${code})`), code).not.toThrow();
+  }
+});

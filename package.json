@@ -8,7 +8,8 @@
     "cf-typegen": "wrangler types",
     "test": "vitest run",
     "typecheck": "tsc --noEmit",
-    "backup": "mkdir -p backups && wrangler d1 execute memory-mcp-v2 --remote --json --command \"SELECT * FROM memories\" > backups/memories-$(date +%Y%m%d-%H%M%S).json"
+    "backup": "mkdir -p backups && wrangler d1 execute memory-mcp-v2 --remote --json --command \"SELECT * FROM memories\" > backups/memories-$(date +%Y%m%d-%H%M%S).json",
+    "eval": "tsx eval/run.mts"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.10.2",
@@ -17,6 +18,7 @@
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^5.20261225.1",
+    "tsx": "^4.23.18",
     "typescript": "^5.8.3",
     "vitest": "^5.1.2",
     "wrangler": "^4.20.0"

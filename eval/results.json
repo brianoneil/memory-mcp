@@ -1,0 +1,134 @@
+{
+  "locomo_held_out": {
+    "before": {
+      "questions": 1118,
+      "first": 0.4,
+      "top5": 2.3,
+      "top10": 4.2,
+      "mrr": 0.012
+    },
+    "after": {
+      "questions": 1118,
+      "first": 61.1,
+      "top5": 81.7,
+      "top10": 86.8,
+      "mrr": 0.7
+    }
+  },
+  "locomo_tuning": {
+    "before": {
+      "questions": 184,
+      "first": 0,
+      "top5": 1.6,
+      "top10": 2.7,
+      "mrr": 0.006
+    },
+    "after": {
+      "questions": 184,
+      "first": 62,
+      "top5": 81.5,
+      "top10": 87,
+      "mrr": 0.707
+    }
+  },
+  "hand": {
+    "before": {
+      "paraphrase": {
+        "n": 30,
+        "first": 0,
+        "top5": 0,
+        "stale": 0,
+        "empty": 30
+      },
+      "keyword": {
+        "n": 14,
+        "first": 4,
+        "top5": 4,
+        "stale": 0,
+        "empty": 4
+      },
+      "changed": {
+        "n": 6,
+        "first": 0,
+        "top5": 0,
+        "stale": 0,
+        "empty": 6
+      },
+      "none": {
+        "n": 10,
+        "first": 0,
+        "top5": 0,
+        "stale": 0,
+        "empty": 10
+      }
+    },
+    "after": {
+      "paraphrase": {
+        "n": 30,
+        "first": 22,
+        "top5": 28,
+        "stale": 0,
+        "empty": 2
+      },
+      "keyword": {
+        "n": 14,
+        "first": 14,
+        "top5": 14,
+        "stale": 0,
+        "empty": 0
+      },
+      "changed": {
+        "n": 6,
+        "first": 5,
+        "top5": 6,
+        "stale": 0,
+        "empty": 0
+      },
+      "none": {
+        "n": 10,
+        "first": 0,
+        "top5": 0,
+        "stale": 0,
+        "empty": 9
+      }
+    }
+  },
+  "importance": {
+    "found_in_top3": {
+      "importance 1": {
+        "before": 0,
+        "after": 89.7
+      },
+      "importance 2": {
+        "before": 0,
+        "after": 89.7
+      },
+      "importance 3": {
+        "before": 0,
+        "after": 93.1
+      },
+      "importance 4": {
+        "before": 0,
+        "after": 93.1
+      },
+      "importance 5": {
+        "before": 0,
+        "after": 93.1
+      }
+    },
+    "equal_relevance_order": [
+      5,
+      4,
+      3,
+      2,
+      1
+    ]
+  },
+  "rescued_by_weak_matches": "2/2",
+  "changed_facts_flagged": 5,
+  "review": {
+    "correct": 26,
+    "total": 26,
+    "wrong": []
+  }
+}

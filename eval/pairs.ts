@@ -1,0 +1,31 @@
+// Labelled pairs for similarity and consolidation. `related` pairs look alike but are different facts:
+// merging or retiring either one would lose information.
+export type PairKind = 'duplicate' | 'conflict' | 'related';
+export const pairs: { kind: PairKind; a: string; b: string }[] = [
+  { kind: 'duplicate', a: 'Sam prefers dark mode in every app.', b: 'Sam likes dark themes and has them on in all applications.' },
+  { kind: 'duplicate', a: 'The API rate limit is 100 requests per minute.', b: 'Clients may call the API at most 100 times a minute.' },
+  { kind: 'duplicate', a: 'Deploys to production require approval from the platform team.', b: 'A platform team member has to approve every production deploy.' },
+  { kind: 'duplicate', a: 'Noor is vegetarian.', b: 'Noor does not eat meat or fish; they are vegetarian.' },
+  { kind: 'duplicate', a: 'Invoices are generated on the first of each month.', b: 'Monthly invoices are created on day 1.' },
+  { kind: 'duplicate', a: 'The team uses Linear to track issues.', b: 'Issue tracking is done in Linear.' },
+  { kind: 'duplicate', a: 'Backups are kept for 30 days.', b: 'Database backups have a retention of 30 days.' },
+  { kind: 'duplicate', a: 'Lee is allergic to penicillin.', b: 'Lee has a penicillin allergy that causes hives.' },
+  { kind: 'conflict', a: 'Sam lives in Boston.', b: 'Sam lives in Denver.' },
+  { kind: 'conflict', a: 'The launch date is March 3.', b: 'The launch has moved to April 21.' },
+  { kind: 'conflict', a: 'The payments service is written in Java.', b: 'The payments service was rewritten in Go.' },
+  { kind: 'conflict', a: "Noor's manager is Carlos.", b: 'Noor now reports to Aisha.' },
+  { kind: 'conflict', a: 'The API rate limit is 60 requests per minute for free accounts.', b: 'Free accounts are limited to 20 API requests per minute.' },
+  { kind: 'conflict', a: 'Continuous integration runs on CircleCI.', b: 'Continuous integration now runs on Buildkite instead of CircleCI.' },
+  { kind: 'conflict', a: 'Lee is single.', b: 'Lee got married in August.' },
+  { kind: 'conflict', a: 'The staging database is PostgreSQL 14.', b: 'The staging database was upgraded to PostgreSQL 16.' },
+  { kind: 'related', a: 'Sam has a dog named Biscuit.', b: 'Sam has a cat named Olive.' },
+  { kind: 'related', a: 'The orders service uses PostgreSQL.', b: 'The search service uses Elasticsearch.' },
+  { kind: 'related', a: "Sam's daughter Mia is in first grade.", b: "Sam's son Theo is in preschool." },
+  { kind: 'related', a: 'Standup is on Tuesday at 9:15.', b: 'The sprint retrospective is on Friday at 2pm.' },
+  { kind: 'related', a: 'Production deploys go through GitHub Actions.', b: 'Production deploys are frozen from December 18 to January 3.' },
+  { kind: 'related', a: 'Noor speaks French.', b: 'Noor speaks Arabic.' },
+  { kind: 'related', a: 'The free plan allows 3 projects.', b: 'The team plan allows 50 projects.' },
+  { kind: 'related', a: 'Lee visited Lisbon in 2023.', b: 'Lee visited Porto in 2024.' },
+  { kind: 'related', a: 'The staging API key is stored in 1Password.', b: 'The production API key is stored in AWS Secrets Manager.' },
+  { kind: 'related', a: 'Sam likes working from cafes in the morning.', b: 'Sam likes quiet offices in the afternoon.' },
+];

@@ -5,7 +5,7 @@ export function getDashboardHTML(): string {
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Memory MCP</title>
-<script defer src="https://cdn.jsdelivr.net/npm/alpinejs@3/dist/cdn.min.js"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/alpinejs@3.17.6/dist/cdn.min.js" integrity="sha384-xIMl+lkjsDN8G/RIDBscY4bn6EwDgUiYfxXAt02gtaARqjJCvekwd9j1fMnY6n5x" crossorigin="anonymous"></script>
 <style>
 :root {
   --bg: #0f1117;
@@ -116,6 +116,19 @@ input:focus { outline: 2px solid var(--accent); outline-offset: 1px; border-colo
 .consol-result.success { border-left: 3px solid var(--success); }
 .consol-result.fail { border-left: 3px solid var(--danger); }
 
+/* Metrics */
+.metric-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: .75rem; margin-bottom: 1rem; }
+.metric { background: var(--surface2); border-radius: 6px; padding: .75rem; }
+.metric-val { font-size: 1.25rem; font-weight: 600; font-variant-numeric: tabular-nums; }
+.table-wrap { overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; font-size: .8rem; font-variant-numeric: tabular-nums; }
+th, td { text-align: right; padding: .35rem .5rem; border-bottom: 1px solid var(--border); white-space: nowrap; }
+th { color: var(--muted); font-weight: 500; }
+th:first-child, td:first-child { text-align: left; }
+select { background: var(--surface2); color: var(--text); border: 1px solid var(--border); border-radius: var(--radius); padding: .35rem .6rem; }
+.level { background: var(--surface2); color: var(--text); }
+.outdated { background: #3a2020; color: #f08a8a; }
+
 /* History */
 .history-row { display: flex; align-items: center; gap: 1rem; padding: .5rem 0; border-bottom: 1px solid var(--border); font-size: .8rem; }
 .status-dot { width: 8px; height: 8px; border-radius: 50%; }
@@ -212,15 +225,15 @@ input:focus { outline: 2px solid var(--accent); outline-offset: 1px; border-colo
     <!-- Consolidation panel -->
     <div class="consol-panel">
       <h3>Memory Consolidation</h3>
-      <p>Uses Workers AI to find redundant memories and suggest merges. Nothing changes until you approve a suggestion, and approved merges can be undone.</p>
+      <p>Uses Workers AI to find duplicate and contradictory memories. Nothing changes until you approve a suggestion, and approved changes can be undone.</p>
       <div style="display:flex;gap:.75rem;flex-wrap:wrap">
         <button class="btn btn-primary" @click="consolidate()" :disabled="consolidating">
-          <span x-show="!consolidating">Find merges</span>
+          <span x-show="!consolidating">Check for duplicates and conflicts</span>
           <span x-show="consolidating"><span class="spin"></span> Running…</span>
         </button>
       </div>
       <div class="consol-result success" x-show="consolResult && consolResult.status === 'completed'" x-cloak>
-        <span x-text="\`Reviewed \${consolResult?.memories_reviewed} memories · \${consolResult?.proposals?.length} merge(s) suggested · \${consolResult?.groups_skipped} group(s) skipped\`"></span>
+        <span x-text="\`Reviewed \${consolResult?.memories_reviewed} memories · \${consolResult?.proposals?.length} suggestion(s) · \${consolResult?.groups_skipped} group(s) skipped\`"></span>
         <div x-show="(consolResult?.ai_errors ?? []).length > 0" style="color:var(--danger);margin-top:.4rem;font-size:.78rem">
           AI errors: <span x-text="(consolResult?.ai_errors ?? []).join('; ')"></span>
         </div>
@@ -230,38 +243,94 @@ input:focus { outline: 2px solid var(--accent); outline-offset: 1px; border-colo
       </div>
     </div>
 
+    <!-- Metrics -->
+    <div class="consol-panel" x-show="metrics" x-cloak>
+      <div style="display:flex;align-items:center;gap:.75rem;margin-bottom:.875rem">
+        <h3 style="margin:0;flex:1">How memory is performing</h3>
+        <select aria-label="Period" x-model.number="days" @change="loadMetrics()" style="width:auto">
+          <option value="1">Last 24 hours</option><option value="7">Last 7 days</option><option value="30">Last 30 days</option><option value="90">Last 90 days</option>
+        </select>
+      </div>
+      <div class="metric-grid">
+        <template x-for="t in tiles()" :key="t.label">
+          <div class="metric" :title="t.help">
+            <div class="metric-val" x-text="t.value"></div>
+            <div class="mem-age" x-text="t.label"></div>
+          </div>
+        </template>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Operation</th><th>Count</th><th>Errors</th><th>Typical ms</th><th>Slowest 5% ms</th></tr></thead>
+          <tbody>
+            <template x-for="o in metrics?.operations ?? []" :key="o.op">
+              <tr><td x-text="o.op"></td><td x-text="o.count"></td><td x-text="pct(o.error_rate)"></td><td x-text="o.p50_ms"></td><td x-text="o.p95_ms"></td></tr>
+            </template>
+          </tbody>
+        </table>
+      </div>
+      <div x-show="metrics?.recall?.recent_empty?.length" style="margin-top:.875rem">
+        <div class="mem-age">Recent searches that found nothing</div>
+        <template x-for="q in metrics?.recall?.recent_empty ?? []" :key="q.ts + q.query">
+          <div style="font-size:.82rem;margin-top:.25rem"><span x-text="q.query"></span> <span class="mem-age" x-text="q.agent_id + ' · ' + relTime(q.ts)"></span></div>
+        </template>
+      </div>
+    </div>
+
+    <!-- Agent keys -->
+    <details class="consol-panel">
+      <summary style="cursor:pointer;font-size:.9rem;font-weight:600">Agent keys</summary>
+      <p style="margin-top:.75rem">Give each agent its own key. It can only read and change what that agent is allowed to, and cannot use this dashboard.</p>
+      <form style="display:flex;gap:.75rem;flex-wrap:wrap;align-items:center" @submit.prevent="createKey()">
+        <input type="text" aria-label="Agent ID" x-model="newKeyAgent" placeholder="Agent ID" required style="width:auto;flex:1;min-width:140px">
+        <label style="font-size:.82rem;display:flex;gap:.4rem;align-items:center"><input type="checkbox" x-model="newKeyShare" style="width:auto"> Can write shared and project memories</label>
+        <button class="btn btn-primary btn-sm">Create key</button>
+      </form>
+      <div class="consol-result success" x-show="createdKey" x-cloak>
+        Copy this now, it is not shown again:<br><code style="word-break:break-all" x-text="createdKey"></code>
+      </div>
+      <template x-for="k in keys" :key="k.id">
+        <div class="history-row">
+          <div style="flex:1"><span x-text="k.agent_id"></span> <span class="mem-age" x-text="(k.can_share ? 'can share · ' : '') + (k.revoked_at ? 'revoked ' + relTime(k.revoked_at) : 'created ' + relTime(k.created_at))"></span></div>
+          <button class="btn btn-danger btn-sm" x-show="!k.revoked_at" @click="revokeKey(k)">Revoke</button>
+        </div>
+      </template>
+    </details>
+
     <!-- Proposals -->
     <div class="consol-result fail" style="margin-bottom:1rem" x-show="proposalError" x-text="proposalError" x-cloak></div>
     <template x-for="p in proposals" :key="p.id">
       <div class="consol-panel">
-        <h3 x-text="(p.status === 'applied' ? 'Merged ' : 'Suggested merge of ') + p.sources.length + ' memories · ' + p.agent_id"></h3>
+        <h3 x-text="proposalTitle(p)"></h3>
+        <p x-show="p.reason" x-text="p.reason"></p>
         <template x-for="o in p.originals" :key="o.id">
           <div class="consol-result">
-            <strong x-text="o.summary"></strong>
-            <div class="mem-content" style="margin:.35rem 0 0" x-text="o.content"></div>
+            <span class="mem-age" x-show="p.kind === 'supersede'" x-text="o.id === p.sources[0].id ? 'Older: will stop being recalled' : 'Newer: stays'"></span>
+            <strong style="display:block" x-text="o.summary"></strong>
+            <div class="mem-content" style="margin:.35rem 0 0" x-show="o.content !== o.summary" x-text="o.content"></div>
           </div>
         </template>
-        <div class="consol-result success" style="margin-bottom:.875rem">
+        <div class="consol-result success" x-show="p.kind === 'merge'">
           <span class="mem-age">Merged version</span><br>
           <strong x-text="p.summary"></strong>
-          <div class="mem-content" style="margin:.35rem 0 0" x-text="p.content"></div>
+          <div class="mem-content" style="margin:.35rem 0 0" x-show="p.content !== p.summary" x-text="p.content"></div>
         </div>
-        <div class="mem-actions" x-show="p.status === 'pending'">
-          <button class="btn btn-primary btn-sm" :disabled="resolving" @click="resolveProposal(p.id, 'apply')">Approve merge</button>
-          <button class="btn btn-ghost btn-sm" :disabled="resolving" @click="resolveProposal(p.id, 'reject')">Keep originals</button>
+        <div class="mem-actions" style="margin-top:.875rem" x-show="p.status === 'pending'">
+          <button class="btn btn-primary btn-sm" :disabled="resolving" @click="resolveProposal(p.id, 'apply')" x-text="p.kind === 'merge' ? 'Approve merge' : 'Retire older memory'"></button>
+          <button class="btn btn-ghost btn-sm" :disabled="resolving" @click="resolveProposal(p.id, 'reject')" x-text="p.kind === 'merge' ? 'Keep originals' : 'Keep both'"></button>
         </div>
-        <div class="mem-actions" x-show="p.status === 'applied'">
-          <button class="btn btn-ghost btn-sm" :disabled="resolving" @click="resolveProposal(p.id, 'undo')">Undo merge</button>
+        <div class="mem-actions" style="margin-top:.875rem" x-show="p.status === 'applied'">
+          <button class="btn btn-ghost btn-sm" :disabled="resolving" @click="resolveProposal(p.id, 'undo')">Undo</button>
         </div>
       </div>
     </template>
-    <button class="btn btn-ghost btn-sm" style="margin-bottom:1.5rem" @click="toggleApplied()" x-text="showApplied ? 'Hide approved merges' : 'Show approved merges'"></button>
+    <button class="btn btn-ghost btn-sm" style="margin-bottom:1.5rem" @click="toggleApplied()" x-text="showApplied ? 'Hide approved changes' : 'Show approved changes'"></button>
 
     <!-- Toolbar -->
     <div class="toolbar">
       <div class="search-wrap">
         <span class="search-icon">⌕</span>
-        <input type="text" x-model.debounce.400ms="searchQuery" @input="loadMemories()" placeholder="Search memories…">
+        <input type="text" x-model="searchQuery" @input.debounce.400ms="loadMemories()" placeholder="Search memories…">
       </div>
       <button class="btn btn-ghost btn-sm" @click="loadMemories()">
         <span x-show="!loadingMem">Refresh</span>
@@ -279,10 +348,12 @@ input:focus { outline: 2px solid var(--accent); outline-offset: 1px; border-colo
               <div class="mem-summary" x-text="m.summary"></div>
               <div class="mem-meta">
                 <span class="class-badge" :class="m.memory_class === 'working_state' ? 'class-ws' : 'class-lt'" x-text="m.memory_class === 'working_state' ? 'working' : 'long-term'"></span>
+                <span class="class-badge level" x-text="m.scope_id ? m.scope + ': ' + m.scope_id : m.scope"></span>
+                <span class="class-badge outdated" x-show="m.superseded_by">outdated</span>
                 <template x-for="t in (m.tags ?? [])" :key="t">
                   <span class="tag" x-text="t"></span>
                 </template>
-                <span class="mem-age" x-text="relTime(m.updated_at)"></span>
+                <span class="mem-age" x-text="m.score != null ? 'match ' + m.score : relTime(m.updated_at)"></span>
                 <span class="mem-age" x-show="m.memory_class === 'working_state' && m.staleness_days != null" x-text="'· ' + m.staleness_days + 'd stale'"></span>
                 <span class="agent-label" x-show="selectedAgent === null" x-text="m.agent_id"></span>
               </div>
@@ -353,6 +424,12 @@ function app() {
     showApplied: false,
     resolving: false,
     proposalError: '',
+    metrics: null,
+    days: 7,
+    keys: [],
+    newKeyAgent: '',
+    newKeyShare: false,
+    createdKey: '',
 
     async init() {
       const saved = sessionStorage.getItem('mcp-key');
@@ -368,7 +445,7 @@ function app() {
         sessionStorage.setItem('mcp-key', this.apiKey);
         this.authed = true;
         this.stats = await r.json();
-        await Promise.all([this.loadAgents(), this.loadMemories(), this.loadHistory(), this.loadProposals()]);
+        await Promise.all([this.loadAgents(), this.loadMemories(), this.loadHistory(), this.loadProposals(), this.loadMetrics(), this.loadKeys()]);
       } catch { this.loginError = 'Could not reach server.'; }
       finally { this.loggingIn = false; }
     },
@@ -400,6 +477,61 @@ function app() {
       this.history = r.ok ? await r.json() : [];
     },
 
+    async loadMetrics() {
+      const r = await this.get('/api/metrics?days=' + this.days);
+      this.metrics = r.ok ? await r.json() : null;
+    },
+
+    pct(n) { return n == null ? '—' : Math.round(n * 1000) / 10 + '%'; },
+
+    tiles() {
+      const m = this.metrics;
+      if (!m) return [];
+      return [
+        { label: 'Searches', value: m.recall.searches, help: 'recall_memories calls with a query' },
+        { label: 'Found nothing', value: this.pct(m.recall.empty_rate), help: 'Searches with no confident match. Rising means gaps in what is stored, or weak search' },
+        { label: 'Result opened', value: this.pct(m.recall.opened_rate), help: 'Searches where the agent then opened a result within 30 minutes. Summaries are often enough, so watch the trend, not the number' },
+        { label: 'Weak match opened', value: m.recall.weak_opened, help: 'Times an agent opened a below-cutoff match. If this grows, the relevance cutoff is too strict' },
+        { label: 'Rated helpful', value: this.pct(m.recall.helpful_rate), help: 'From ' + m.recall.feedback_count + ' recall_feedback reports' },
+        { label: 'Keyword only', value: this.pct(m.recall.degraded_rate), help: 'Searches made while the embedding model was unavailable. Should be near 0' },
+        { label: 'Stored', value: m.writes.stored, help: 'New memories' },
+        { label: 'Duplicates blocked', value: m.writes.duplicates_blocked, help: 'Identical memories not stored again' },
+        { label: 'Facts replaced', value: m.writes.superseded, help: 'Outdated memories retired by agents' },
+        { label: 'Never recalled', value: m.memories.not_recalled + ' of ' + m.memories.current, help: 'Current memories no search or session returned in this period' },
+        { label: 'Missing vectors', value: m.memories.missing_vectors, help: 'Memories found by keyword only until the daily job fills them in. Should be 0' },
+        { label: 'Suggestions approved', value: this.pct(m.review.approval_rate), help: 'How often you agree with the AI reviewer' },
+      ];
+    },
+
+    async loadKeys() {
+      const r = await this.get('/api/keys');
+      this.keys = r.ok ? await r.json() : [];
+    },
+
+    async createKey() {
+      const r = await fetch('/api/keys', {
+        method: 'POST',
+        headers: { ...this.headers(), 'Content-Type': 'application/json' },
+        body: JSON.stringify({ agent_id: this.newKeyAgent, can_share: this.newKeyShare }),
+      });
+      const data = await r.json();
+      this.createdKey = r.ok ? data.key : '';
+      if (r.ok) { this.newKeyAgent = ''; this.newKeyShare = false; }
+      await this.loadKeys();
+    },
+
+    async revokeKey(k) {
+      if (!confirm('Revoke this key for ' + k.agent_id + '? The agent will lose access immediately.')) return;
+      await fetch('/api/keys/' + k.id, { method: 'DELETE', headers: this.headers() });
+      await this.loadKeys();
+    },
+
+    proposalTitle(p) {
+      const done = p.status === 'applied';
+      if (p.kind === 'supersede') return (done ? 'Retired outdated memory · ' : 'Possible contradiction · ') + p.agent_id;
+      return (done ? 'Merged ' : 'Suggested merge of ') + p.sources.length + ' memories · ' + p.agent_id;
+    },
+
     async loadProposals() {
       const agent = this.selectedAgent ? '&agent_id=' + encodeURIComponent(this.selectedAgent) : '';
       const statuses = this.showApplied ? ['pending', 'applied'] : ['pending'];
@@ -421,7 +553,7 @@ function app() {
       try {
         const r = await fetch('/api/proposals/' + id + '/' + action, { method: 'POST', headers: this.headers() });
         if (!r.ok) this.proposalError = (await r.json()).error;
-        await Promise.all([this.loadProposals(), this.loadMemories(), this.loadAgents()]);
+        await Promise.all([this.loadProposals(), this.loadMemories(), this.loadAgents(), this.loadMetrics()]);
         const sr = await this.get('/api/stats');
         if (sr.ok) this.stats = await sr.json();
       } catch (e) { this.proposalError = String(e); }

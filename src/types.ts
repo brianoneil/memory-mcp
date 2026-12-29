@@ -5,6 +5,10 @@ export interface Env {
 }
 
 export type MemoryClass = 'long_term' | 'working_state';
+export const SCOPES = ['shared', 'project', 'agent', 'session'] as const;
+export type Scope = (typeof SCOPES)[number];
+export const SOURCES = ['user_stated', 'observed', 'inferred', 'unknown'] as const;
+export type Source = (typeof SOURCES)[number] | 'consolidated';
 
 export interface Memory {
   id: string;
@@ -17,37 +21,32 @@ export interface Memory {
   metadata: Record<string, unknown>;
   created_at: number;
   updated_at: number;
+  scope: Scope;
+  scope_id: string;
+  source: Source;
+  valid_from: number | null;
+  superseded_by: string | null;
+  superseded_at: number | null;
 }
 
-export interface MemoryRow {
-  id: string;
-  agent_id: string;
-  content: string;
-  summary: string;
-  tags: string;
-  importance: number;
-  memory_class: MemoryClass;
-  metadata: string;
-  created_at: number;
-  updated_at: number;
-}
+export type MemoryRow = Omit<Memory, 'tags' | 'metadata'> & { tags: string; metadata: string };
 
 export function rowToMemory(row: MemoryRow): Memory {
   return {
     ...row,
     tags: JSON.parse(row.tags) as string[],
     metadata: JSON.parse(row.metadata) as Record<string, unknown>,
-    memory_class: (row.memory_class ?? 'long_term') as MemoryClass,
   };
 }
 
-export interface MemorySummary {
-  id: string;
+/** Who is asking. Every read and write is checked against this. */
+export interface Viewer {
   agent_id: string;
-  summary: string;
-  tags: string[];
-  importance: number;
-  memory_class: MemoryClass;
-  staleness_days?: number;
-  created_at: number;
+  admin: boolean;
+  can_share: boolean;
+  project?: string;
+  session_id?: string;
 }
+
+/** A problem the caller can fix; its message is safe to return. */
+export class UserError extends Error {}
