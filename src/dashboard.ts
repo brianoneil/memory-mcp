@@ -621,7 +621,7 @@ select { background: var(--surface2); color: var(--text); border: 1px solid var(
             <span class="tag" style="margin-left:.4rem" x-show="k.kind === 'oauth'" x-text="k.client_name || 'OAuth app'"></span>
             <span class="mem-age" x-text="k.revoked_at ? 'revoked ' + relTime(k.revoked_at) : 'created ' + relTime(k.created_at)"></span></div>
           <label x-show="!k.revoked_at" style="font-size:.78rem;display:flex;gap:.35rem;align-items:center;white-space:nowrap" title="Shared memories reach every agent; project memories reach agents working in the same project">
-            <input type="checkbox" style="width:auto" :checked="!!k.can_share" :disabled="k.saving" @change="setSharing(k, $event.target.checked)"> Can share</label>
+            <input type="checkbox" style="width:auto" :checked="!!k.can_share" :disabled="!!k.saving" @change="setSharing(k, $event.target.checked)"> Can share</label>
           <button class="btn btn-danger btn-sm" x-show="!k.revoked_at" @click="revokeKey(k)">Revoke</button>
         </div>
       </template>
