@@ -2,6 +2,9 @@ name = "memory-mcp-v2"
 main = "src/index.ts"
 compatibility_date = "2025-08-01"
 compatibility_flags = ["nodejs_compat"]
+# Keep the workers.dev address working alongside the custom one
+workers_dev = true
+routes = [{ pattern = "mem.harnesshq.dev", custom_domain = true }]
 
 [[d1_databases]]
 binding = "DB"
@@ -20,3 +23,5 @@ enabled = true
 
 [vars]
 # API key is set via: wrangler secret put API_KEY
+# For local OAuth testing the route above would make wrangler dev advertise the custom domain:
+#   npx wrangler dev --var PUBLIC_ORIGIN:http://localhost:8787
