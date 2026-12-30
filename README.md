@@ -14,6 +14,8 @@ Create a key for it in the dashboard (`/`, sign in with the admin key), then:
 } } }
 ```
 
+Then paste [AGENTS-snippet.md](AGENTS-snippet.md) into the project's `AGENTS.md`. Claude Code reads that file when the project has no `CLAUDE.md`; if it has one, add a line `@AGENTS.md` to it. **Codex needs this**: it hardly uses memory on the server's own instructions.
+
 An agent key can only act as its own agent. It cannot use the dashboard, approve changes, or write shared and project memories unless you allow that when creating it. The admin key (`API_KEY` secret) can do everything; keep it out of agents.
 
 ## How it behaves
@@ -68,6 +70,50 @@ npm run backup            # memories to backups/ (not in git)
 Run the eval before and after changing anything in `src/search.ts`. LoCoMo conversations 0–4 are for tuning; do not tune against 5–9, or the held-out score stops meaning anything. A few questions decide each percentage point, so do not chase small differences. LoCoMo is CC BY-NC 4.0 and is downloaded, not included.
 
 Deploy with `npx wrangler d1 migrations apply memory-mcp-v2 --remote`, then `npx wrangler deploy`.
+
+## Tune the instructions
+
+The wording agents get when they connect is `INSTRUCTIONS` in `src/index.ts`. `eval/agent` tests it on real agents: headless Claude Code or Codex, with none of your own settings, talks through scripted conversations against this server and a throwaway local database. Then new conversations ask things that only a good memory can answer.
+
+```sh
+npm run eval:agent -- --model haiku --variants shipped,before --reps 4 --show
+npm run eval:agent -- --only secret,half-done --show    # a few scenarios, with every memory and verdict
+npm run eval:agent -- --model gpt-6-luna --variants shipped,agents-md   # Codex, with and without the AGENTS.md section
+node eval/agent/show.mjs "message queue"                # full conversations that mention something
+```
+
+1. Add a wording to `variants` in `eval/agent/instructions.ts`, or a conversation that went wrong to `eval/agent/scenarios.ts`: what was said, what to keep, what not to, and a later question.
+2. Compare on **Haiku** first. Stronger models do well with almost any wording, so they hide the differences. Then check Sonnet for noise and leaked secrets.
+3. Copy the winner into `src/index.ts`. Only then run `--set held`, and do not edit the wording to fix what it shows.
+
+It uses your Claude and Codex logins and counts towards their limits. It stops at 60% of Claude's 5-hour allowance (`--max-usage`); it cannot see Codex's. 64 Haiku runs take about two minutes. Unchanged runs are reused from `eval/.cache`. Differences smaller than the ± are luck.
+
+Held-out scenarios, December 2026 (Haiku 4 runs each, Sonnet 2, Opus 1):
+
+| | Words | Later replies right: Haiku | Sonnet | Opus | Facts kept: Haiku | Sonnet | Opus |
+|---|---|---|---|---|---|---|---|
+| Before | 91 | 50% ±12 | 88% ±10 | 92% ±12 | 38% ±11 | 97% ±5 | 87% ±17 |
+| Before, plus a long skill, since removed | 1,337 | 52% ±12 | 92% ±9 | | 52% ±13 | 100% | |
+| Shipped | 134 | 96% ±4 | 100% | 100% | 78% ±8 | 93% ±8 | 93% ±10 |
+
+The same scenarios with the old server wording, with and without the AGENTS.md section (Haiku and Luna 2 runs each, the others 1):
+
+| | Later replies right: without | with | Facts kept: without | with |
+|---|---|---|---|---|
+| Codex, gpt-6-luna | 27% ±13 | 69% ±16 | 7% ±8 | 70% ±14 |
+| Codex, gpt-6.2-sol | 38% ±20 | 77% ±18 | 20% ±17 | 87% ±14 |
+| Claude Haiku | 50% ±19 | 96% ±6 | 40% ±17 | 97% ±5 |
+| Claude Sonnet | 92% ±12 | 100% | 93% ±11 | 100% |
+
+What mattered, on the tuning scenarios:
+
+- **"However simple the question"**: agents stored preferences, then skipped `start_session` for easy questions and never saw them.
+- **"Right away… often said in passing" together with the list of kinds**: Haiku kept 50% of facts with neither, 63% with either one, 92% with both.
+- **"Never store secrets, even if asked"**: the old wording let Sonnet store an API key in both runs.
+- **In AGENTS.md, "first message only" and "every message"**: pasting the server's wording there made Luna call `start_session` on every message and store almost nothing.
+- **"Leave `scope` unset"**: 18 of 40 saves from Codex were refused because it chose `shared` or `project` with a key that may not write them.
+- Luna still forgets facts mentioned while it is busy editing code. No wording tried fixed that.
+- Tried and dropped: "clear to a stranger", moods and pasted text, "anything you do not store is forgotten". They made no measurable difference.
 
 ## Limits
 
