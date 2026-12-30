@@ -2,7 +2,7 @@ import { createKey, listKeys, revokeKey } from './auth.js';
 import { consolidationDetail, runConsolidation } from './consolidate.js';
 import { deleteMemory, getMemory, updateMemory } from './db.js';
 import { embedMissing } from './embed.js';
-import { getMetrics, record } from './metrics.js';
+import { getLive, getMetrics, record } from './metrics.js';
 import { ProposalStatus, applyProposal, listProposals, rejectProposal, undoProposal } from './proposals.js';
 import { recall } from './search.js';
 import { Env, UserError, Viewer } from './types.js';
@@ -52,6 +52,9 @@ async function route(request: Request, env: Env, pathname: string): Promise<Resp
   }
 
   if (route === 'GET /api/metrics') return json(await getMetrics(db, number('days', 7, 90)));
+
+  // Polled every few seconds by the dashboard, so it reads only a short window
+  if (route === 'GET /api/live') return json(await getLive(db, number('minutes', 30, 60)));
 
   // Searching uses the same engine agents do, so the dashboard shows what they would get
   if (route === 'GET /api/memories') {

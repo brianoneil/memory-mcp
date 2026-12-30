@@ -422,6 +422,43 @@ describe('metrics', () => {
     expect(r.json()).toMatchObject({ recall: { searches: 0, empty_rate: null }, memories: { current: 0 } });
   });
 
+  test('live view counts searches, hits and the memories they returned', async () => {
+    const ann = await newKey('ann');
+    const { id } = await store(ann, 'heron nesting season');
+    await call(ann, 'recall_memories', { query: 'heron nesting' });
+    await call(ann, 'recall_memories', { query: 'submarine cable' });
+
+    const live = (await http('GET', '/api/live?minutes=5')).json();
+    expect(live.totals).toMatchObject({ searches: 2, hits: 1, empty: 1, hit_rate: 0.5 });
+    expect(live.top_memories[0]).toMatchObject({ id, hits: 1 });
+    expect(live.events.some((e: any) => e.op === 'recall_memories' && e.detail.query === 'heron nesting')).toBe(true);
+    // One bucket per minute, including the quiet ones, so a gap in the chart means no traffic
+    expect(live.buckets).toHaveLength(5);
+    expect(live.buckets.every((b: any) => typeof b.t === 'number' && typeof b.searches === 'number')).toBe(true);
+    expect(live.buckets.reduce((a: number, b: any) => a + b.hits, 0)).toBe(1);
+  });
+
+  test('live view clamps its window and is clean with no traffic', async () => {
+    const idle = (await http('GET', '/api/live')).json();
+    expect(idle.buckets).toHaveLength(30);
+    expect(idle.totals).toMatchObject({ ops: 0, searches: 0, hit_rate: null, p50_ms: null });
+    expect(idle.top_memories).toEqual([]);
+    expect((await http('GET', '/api/live?minutes=999')).json().buckets).toHaveLength(60);
+  });
+
+  test('the period series agrees with the headline numbers', async () => {
+    const ann = await newKey('ann');
+    const { id } = await store(ann, 'heron nesting season');
+    await call(ann, 'recall_memories', { query: 'heron nesting' });
+    await call(ann, 'recall_memories', { query: 'submarine cable' });
+
+    const m = (await http('GET', '/api/metrics?days=1')).json();
+    expect(m.series.bucket_ms).toBe(3_600_000);
+    expect(m.series.buckets.reduce((a: number, b: any) => a + b.searches, 0)).toBe(2);
+    expect(m.series.buckets.reduce((a: number, b: any) => a + b.hits, 0)).toBe(1);
+    expect(m.top_recalled[0]).toMatchObject({ id, hits: 1 });
+  });
+
   test('internal errors are recorded but their details are not sent to agents', async () => {
     const ann = await newKey('ann');
     const real = env.DB;
@@ -441,7 +478,11 @@ test('dashboard script and expressions are valid JavaScript', async () => {
   const { text } = await http('GET', '/', undefined, null);
   const script = [...text.matchAll(/<script>([\s\S]*?)<\/script>/g)].at(-1)![1]!;
   expect(() => new Function(script)).not.toThrow();
-  for (const [, attr, code] of text.matchAll(/\s(x-text|x-show|:key|:class|:style|:title|:disabled|@click|@change)="([^"]*)"/g)) {
+  // Every binding the page relies on, including the chart SVG and its pointer handlers
+  const attrs = /\s(x-text|x-show|x-html|:key|:class|:style|:title|:disabled|:[a-z][a-z0-9-]*|@[a-z.]+)="([^"]*)"/g;
+  for (const [, attr, code] of text.matchAll(attrs)) {
     expect(() => new Function(attr!.startsWith('@') ? code! : `return (${code})`), code).not.toThrow();
   }
+  expect(text).toContain('Live performance');
+  expect(text).toContain('api/live');
 });

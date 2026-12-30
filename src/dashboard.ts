@@ -23,10 +23,19 @@ export function getDashboardHTML(): string {
   --imp3: #f0c040;
   --imp4: #f07840;
   --imp5: #ff4d4d;
+  /* Chart tokens. Validated against the chart well (#0f1117): see docs/dashboard.md */
+  --chart-1: #338ced;
+  --chart-2: #e76624;
+  --chart-ok: #0aac23;
+  --chart-warn: #fbb315;
+  --chart-bad: #dc3c3d;
+  --chart-grid: #2e3149;
+  --chart-axis: #474b6b;
   --radius: 8px;
   --font: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
 }
 *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+[x-cloak] { display: none !important; }
 body { font-family: var(--font); background: var(--bg); color: var(--text); min-height: 100vh; }
 a { color: var(--accent); }
 
@@ -136,6 +145,73 @@ select { background: var(--surface2); color: var(--text); border: 1px solid var(
 .dot-fail { background: var(--danger); }
 .dot-run { background: var(--imp3); }
 
+/* Live panel */
+.panel-head { display: flex; align-items: center; gap: .75rem; margin-bottom: .5rem; flex-wrap: wrap; }
+.panel-head h3 { margin: 0; flex: 1; }
+.panel-tools { display: flex; align-items: center; gap: .5rem; }
+.live-status { display: flex; align-items: center; gap: .4rem; font-size: .74rem; color: var(--muted); margin-bottom: .875rem; }
+.pulse { width: 7px; height: 7px; border-radius: 50%; background: var(--muted); opacity: .5; }
+.pulse.on { background: var(--success); opacity: 1; animation: pulse 2s ease-in-out infinite; }
+@keyframes pulse { 50% { opacity: .35; } }
+@media (prefers-reduced-motion: reduce) { .pulse.on { animation: none; } }
+
+/* Charts */
+.chart-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: .75rem; margin-bottom: .75rem; align-items: start; }
+.chart-card { background: var(--bg); border: 1px solid var(--border); border-radius: var(--radius); padding: .75rem .875rem .5rem; position: relative; margin: 0; }
+.chart-card figcaption { display: flex; flex-wrap: wrap; align-items: baseline; gap: .05rem .5rem; margin-bottom: .35rem; }
+.chart-title { font-size: .82rem; font-weight: 600; }
+.chart-sub { font-size: .71rem; color: var(--muted); flex: 1 1 auto; }
+.legend { flex: 0 0 100%; display: flex; gap: .875rem; margin-top: .1rem; font-size: .71rem; color: var(--muted); flex-wrap: wrap; }
+.legend-item { display: inline-flex; align-items: center; gap: .3rem; }
+.key-line { width: 14px; height: 2px; border-radius: 1px; }
+.key-box { width: 9px; height: 9px; border-radius: 2px; }
+.chart-frame { border-radius: 6px; }
+.chart-frame:focus { outline: none; }
+.chart-frame:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.chart { width: 100%; height: auto; display: block; }
+.chart text { font-size: 10px; fill: var(--muted); font-variant-numeric: tabular-nums; }
+.chart .grid-line { stroke: var(--chart-grid); stroke-width: 1; }
+.chart .baseline { stroke: var(--chart-axis); stroke-width: 1; }
+.chart .crosshair { stroke: var(--muted); stroke-width: 1; }
+.chart .hit { fill: transparent; }
+.chart .hit:focus { outline: none; }
+.chart .hit:focus-visible { stroke: var(--accent); stroke-width: 1; }
+
+.tip { position: absolute; top: .35rem; transform: translateX(-50%); background: #090b11; border: 1px solid var(--border); border-radius: 6px; padding: .4rem .55rem; font-size: .71rem; pointer-events: none; z-index: 5; box-shadow: 0 8px 20px rgba(0,0,0,.5); min-width: 104px; }
+.tip-title { color: var(--muted); margin-bottom: .25rem; white-space: nowrap; }
+.tip-row { display: flex; align-items: center; gap: .4rem; white-space: nowrap; }
+.tip-val { font-weight: 600; font-variant-numeric: tabular-nums; margin-left: auto; padding-left: .5rem; }
+.tip-name { color: var(--muted); }
+.tip-key { width: 10px; height: 2px; border-radius: 1px; flex-shrink: 0; }
+
+.kpi-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(112px, 1fr)); gap: .6rem; margin-bottom: .875rem; }
+.tile { background: var(--bg); border: 1px solid var(--border); border-radius: 6px; padding: .55rem .7rem; }
+.tile-label { font-size: .69rem; color: var(--muted); }
+.tile-value { font-size: 1.3rem; font-weight: 600; line-height: 1.25; }
+.tile-spark { width: 100%; height: 22px; display: block; margin-top: .15rem; }
+
+.table-view { margin-top: .35rem; }
+.table-view summary { cursor: pointer; color: var(--muted); font-size: .72rem; }
+.table-view table { margin-top: .35rem; }
+
+.rank-list { display: flex; flex-direction: column; gap: .35rem; }
+.rank-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(60px, 34%) 36px; align-items: center; gap: .5rem; font-size: .76rem; }
+.rank-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rank-track { height: 8px; background: var(--chart-grid); border-radius: 4px; overflow: hidden; }
+.rank-fill { height: 100%; border-radius: 4px; background: var(--chart-1); transition: width .35s ease; }
+.rank-val { text-align: right; font-variant-numeric: tabular-nums; color: var(--muted); }
+
+.feed { list-style: none; display: flex; flex-direction: column; max-height: 232px; overflow-y: auto; }
+.feed li { display: flex; align-items: center; gap: .5rem; padding: .3rem 0; border-bottom: 1px solid var(--border); font-size: .76rem; }
+.feed li:last-child { border-bottom: 0; }
+.feed li.fresh { animation: fresh 1.2s ease-out; }
+@keyframes fresh { from { background: rgba(108, 142, 255, .16); } to { background: transparent; } }
+@media (prefers-reduced-motion: reduce) { .feed li.fresh { animation: none; } }
+.feed-op { font-weight: 600; white-space: nowrap; }
+.feed-text { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); }
+.feed-ms { font-variant-numeric: tabular-nums; color: var(--muted); white-space: nowrap; }
+.dot-err { background: var(--danger); }
+
 /* Empty */
 .empty { text-align: center; padding: 3rem 1rem; color: var(--muted); }
 .empty p { margin-top: .5rem; font-size: .875rem; }
@@ -146,6 +222,12 @@ select { background: var(--surface2); color: var(--text); border: 1px solid var(
 
 .logout-btn { background: none; border: none; color: var(--muted); font-size: .8rem; cursor: pointer; padding: .25rem .5rem; border-radius: 4px; }
 .logout-btn:hover { color: var(--text); }
+@media (max-width: 760px) {
+  .app { grid-template-columns: 1fr; }
+  .sidebar { border-right: 0; border-bottom: 1px solid var(--border); }
+  .main { padding: 1rem .75rem; }
+  .chart-card { padding: .625rem .625rem .35rem; }
+}
 </style>
 </head>
 <body x-data="app()" x-init="init()">
@@ -222,6 +304,176 @@ select { background: var(--surface2); color: var(--text); border: 1px solid var(
       <h1 x-text="selectedAgent ? selectedAgent : 'All memories'"></h1>
     </div>
 
+    <!-- Live: what is happening right now -->
+    <section class="consol-panel" x-show="live" x-cloak>
+      <div class="panel-head">
+        <h3>Live performance</h3>
+        <div class="panel-tools">
+          <select aria-label="Live window" x-model.number="liveMinutes" @change="loadLive()" style="width:auto">
+            <option value="15">Last 15 min</option>
+            <option value="30">Last 30 min</option>
+            <option value="60">Last 60 min</option>
+          </select>
+          <button class="btn btn-ghost btn-sm" @click="toggleLive()" x-text="liveOn ? 'Pause' : 'Resume'"></button>
+        </div>
+      </div>
+      <p class="live-status">
+        <span class="pulse" :class="{ on: liveOn }"></span>
+        <span x-text="liveOn ? 'Updates every few seconds · ' + relTime(liveAt) : 'Paused · showing ' + relTime(liveAt)"></span>
+      </p>
+
+      <div class="kpi-row">
+        <template x-for="t in liveTiles()" :key="t.label">
+          <div class="tile" :title="t.help">
+            <div class="tile-label" x-text="t.label"></div>
+            <div class="tile-value" x-text="t.value"></div>
+            <svg class="tile-spark" viewBox="0 0 100 22" preserveAspectRatio="none" aria-hidden="true" x-show="t.path">
+              <path :d="t.path" fill="none" stroke="var(--muted)" stroke-width="1.5" vector-effect="non-scaling-stroke" stroke-linejoin="round" stroke-linecap="round"/>
+              <circle cx="100" :cy="t.endY" r="2.5" fill="var(--chart-1)"/>
+            </svg>
+          </div>
+        </template>
+      </div>
+
+      <div class="chart-grid">
+        <!-- Latency -->
+        <figure class="chart-card">
+          <figcaption>
+            <span class="chart-title">Latency</span>
+            <span class="chart-sub">milliseconds per request</span>
+            <span class="legend">
+              <span class="legend-item"><span class="key-line" style="background:var(--chart-1)"></span>Typical (p50)</span>
+              <span class="legend-item"><span class="key-line" style="background:var(--chart-2)"></span>Slowest 5% (p95)</span>
+            </span>
+          </figcaption>
+          <div class="chart-frame" tabindex="0" role="img" :aria-label="chartLabel('latency')"
+               @pointermove="hoverAt($event, 'latency')" @pointerleave="clearHover('latency')"
+               @focus="stepHover('latency', 0)" @blur="clearHover('latency')"
+               @keydown.left.prevent="stepHover('latency', -1)" @keydown.right.prevent="stepHover('latency', 1)">
+            <svg class="chart" viewBox="0 0 720 190" aria-hidden="true" x-html="latencySvg()"></svg>
+          </div>
+          <div class="tip" x-show="hovLatency != null" x-cloak :style="{ left: tipLeft('latency'), transform: tipShift('latency') }">
+            <div class="tip-title" x-text="tipTitle('latency')"></div>
+            <template x-for="r in latencyTip()" :key="r.name">
+              <div class="tip-row">
+                <span class="tip-key" :style="'background:' + r.color"></span>
+                <span class="tip-name" x-text="r.name"></span>
+                <span class="tip-val" x-text="r.value"></span>
+              </div>
+            </template>
+          </div>
+          <details class="table-view">
+            <summary>Table</summary>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>Minute</th><th>Requests</th><th>Typical ms</th><th>Slowest 5% ms</th><th>Errors</th></tr></thead>
+                <tbody>
+                  <template x-for="b in live?.buckets ?? []" :key="b.t">
+                    <tr><td x-text="tipTime(b.t, 60000)"></td><td x-text="b.ops"></td><td x-text="b.p50_ms ?? '—'"></td><td x-text="b.p95_ms ?? '—'"></td><td x-text="b.errors"></td></tr>
+                  </template>
+                </tbody>
+              </table>
+            </div>
+          </details>
+        </figure>
+
+        <!-- Search outcomes -->
+        <figure class="chart-card">
+          <figcaption>
+            <span class="chart-title">Search outcomes</span>
+            <span class="chart-sub">every search, by result</span>
+            <span class="legend">
+              <span class="legend-item"><span class="key-box" style="background:var(--chart-ok)"></span>Matched</span>
+              <span class="legend-item"><span class="key-box" style="background:var(--chart-warn)"></span>Weak only</span>
+              <span class="legend-item"><span class="key-box" style="background:var(--chart-bad)"></span>Nothing</span>
+            </span>
+          </figcaption>
+          <div class="chart-frame" tabindex="0" role="img" :aria-label="chartLabel('outcomes')"
+               @pointermove="hoverAt($event, 'outcomes')" @pointerleave="clearHover('outcomes')"
+               @focus="stepHover('outcomes', 0)" @blur="clearHover('outcomes')"
+               @keydown.left.prevent="stepHover('outcomes', -1)" @keydown.right.prevent="stepHover('outcomes', 1)">
+            <svg class="chart" viewBox="0 0 720 190" aria-hidden="true" x-html="outcomesSvg()"></svg>
+          </div>
+          <div class="tip" x-show="hovOutcomes != null" x-cloak :style="{ left: tipLeft('outcomes'), transform: tipShift('outcomes') }">
+            <div class="tip-title" x-text="tipTitle('outcomes')"></div>
+            <template x-for="r in outcomeTip()" :key="r.name">
+              <div class="tip-row">
+                <span class="tip-key" :style="'background:' + r.color"></span>
+                <span class="tip-name" x-text="r.name"></span>
+                <span class="tip-val" x-text="r.value"></span>
+              </div>
+            </template>
+          </div>
+          <details class="table-view">
+            <summary>Table</summary>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>Minute</th><th>Matched</th><th>Weak only</th><th>Nothing</th><th>Hit rate</th></tr></thead>
+                <tbody>
+                  <template x-for="b in live?.buckets ?? []" :key="b.t">
+                    <tr><td x-text="tipTime(b.t, 60000)"></td><td x-text="b.hits"></td><td x-text="b.weak_only"></td><td x-text="b.empty - b.weak_only"></td><td x-text="pct(b.searches ? b.hits / b.searches : null)"></td></tr>
+                  </template>
+                </tbody>
+              </table>
+            </div>
+          </details>
+        </figure>
+      </div>
+
+      <div class="chart-grid">
+        <!-- Most recalled -->
+        <figure class="chart-card">
+          <figcaption>
+            <span class="chart-title">Most recalled memories</span>
+            <span class="chart-sub">searches that returned each one</span>
+          </figcaption>
+          <div class="rank-list" style="margin-top:.4rem">
+            <template x-for="m in live?.top_memories ?? []" :key="m.id">
+              <div class="rank-row" :title="m.summary">
+                <span class="rank-label" x-text="m.summary"></span>
+                <span class="rank-track"><span class="rank-fill" :style="'width:' + barPct(m.hits, topHits()) + '%'"></span></span>
+                <span class="rank-val" x-text="m.hits"></span>
+              </div>
+            </template>
+          </div>
+          <p class="mem-age" x-show="!(live?.top_memories ?? []).length">No memory has been recalled in this window.</p>
+          <details class="table-view">
+            <summary>Table</summary>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>Memory</th><th>Matched</th><th>Weak</th></tr></thead>
+                <tbody>
+                  <template x-for="m in live?.top_memories ?? []" :key="m.id">
+                    <tr><td x-text="m.summary"></td><td x-text="m.hits"></td><td x-text="m.weak"></td></tr>
+                  </template>
+                </tbody>
+              </table>
+            </div>
+          </details>
+        </figure>
+
+        <!-- Activity -->
+        <figure class="chart-card">
+          <figcaption>
+            <span class="chart-title">Activity</span>
+            <span class="chart-sub">newest first</span>
+          </figcaption>
+          <ul class="feed" style="margin-top:.4rem">
+            <template x-for="(e, i) in live?.events ?? []" :key="e.ts + e.op + i">
+              <li :class="{ fresh: i === 0 && liveOn }">
+                <span class="status-dot" :class="e.ok ? 'dot-ok' : 'dot-err'"></span>
+                <span class="feed-op" x-text="opLabel(e.op)"></span>
+                <span class="feed-text" x-text="eventText(e)"></span>
+                <span class="feed-ms" x-text="e.latency_ms + ' ms'"></span>
+                <span class="mem-age" x-text="relTime(e.ts)"></span>
+              </li>
+            </template>
+          </ul>
+          <p class="mem-age" x-show="!(live?.events ?? []).length">Nothing yet. Searches and saves appear here as they happen.</p>
+        </figure>
+      </div>
+    </section>
+
     <!-- Consolidation panel -->
     <div class="consol-panel">
       <h3>Memory Consolidation</h3>
@@ -259,6 +511,80 @@ select { background: var(--surface2); color: var(--text); border: 1px solid var(
           </div>
         </template>
       </div>
+      <div class="chart-grid">
+        <!-- Search outcomes over the period -->
+        <figure class="chart-card">
+          <figcaption>
+            <span class="chart-title">Search outcomes</span>
+            <span class="chart-sub" x-text="bucketName()"></span>
+            <span class="legend">
+              <span class="legend-item"><span class="key-box" style="background:var(--chart-ok)"></span>Matched</span>
+              <span class="legend-item"><span class="key-box" style="background:var(--chart-warn)"></span>Weak only</span>
+              <span class="legend-item"><span class="key-box" style="background:var(--chart-bad)"></span>Nothing</span>
+            </span>
+          </figcaption>
+          <div class="chart-frame" tabindex="0" role="img" :aria-label="chartLabel('period')"
+               @pointermove="hoverAt($event, 'period')" @pointerleave="clearHover('period')"
+               @focus="stepHover('period', 0)" @blur="clearHover('period')"
+               @keydown.left.prevent="stepHover('period', -1)" @keydown.right.prevent="stepHover('period', 1)">
+            <svg class="chart" viewBox="0 0 720 190" aria-hidden="true" x-html="periodSvg()"></svg>
+          </div>
+          <div class="tip" x-show="hovPeriod != null" x-cloak :style="{ left: tipLeft('period'), transform: tipShift('period') }">
+            <div class="tip-title" x-text="tipTitle('period')"></div>
+            <template x-for="r in periodTip()" :key="r.name">
+              <div class="tip-row">
+                <span class="tip-key" :style="'background:' + r.color"></span>
+                <span class="tip-name" x-text="r.name"></span>
+                <span class="tip-val" x-text="r.value"></span>
+              </div>
+            </template>
+          </div>
+          <details class="table-view">
+            <summary>Table</summary>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>Bucket</th><th>Matched</th><th>Weak only</th><th>Nothing</th><th>Hit rate</th></tr></thead>
+                <tbody>
+                  <template x-for="b in metrics?.series?.buckets ?? []" :key="b.t">
+                    <tr><td x-text="tipTime(b.t, metrics?.series?.bucket_ms)"></td><td x-text="b.hits"></td><td x-text="b.weak_only"></td><td x-text="b.empty - b.weak_only"></td><td x-text="pct(b.searches ? b.hits / b.searches : null)"></td></tr>
+                  </template>
+                </tbody>
+              </table>
+            </div>
+          </details>
+        </figure>
+
+        <!-- Slowest operations -->
+        <figure class="chart-card">
+          <figcaption>
+            <span class="chart-title">Slowest operations</span>
+            <span class="chart-sub">slowest 5%, milliseconds</span>
+          </figcaption>
+          <div class="rank-list" style="margin-top:.4rem">
+            <template x-for="o in slowestOps()" :key="o.op">
+              <div class="rank-row" :title="o.count + ' calls · typical ' + (o.p50_ms ?? '—') + ' ms'">
+                <span class="rank-label" x-text="opLabel(o.op)"></span>
+                <span class="rank-track"><span class="rank-fill" :style="'width:' + barPct(o.p95_ms ?? 0, slowestHits()) + '%'"></span></span>
+                <span class="rank-val" x-text="o.p95_ms ?? '—'"></span>
+              </div>
+            </template>
+          </div>
+          <details class="table-view">
+            <summary>Table</summary>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>Operation</th><th>Calls</th><th>Typical ms</th><th>Slowest 5% ms</th><th>Errors</th></tr></thead>
+                <tbody>
+                  <template x-for="o in metrics?.operations ?? []" :key="o.op">
+                    <tr><td x-text="o.op"></td><td x-text="o.count"></td><td x-text="o.p50_ms"></td><td x-text="o.p95_ms"></td><td x-text="pct(o.error_rate)"></td></tr>
+                  </template>
+                </tbody>
+              </table>
+            </div>
+          </details>
+        </figure>
+      </div>
+
       <div class="table-wrap">
         <table>
           <thead><tr><th>Operation</th><th>Count</th><th>Errors</th><th>Typical ms</th><th>Slowest 5% ms</th></tr></thead>
@@ -427,6 +753,14 @@ function app() {
     proposalError: '',
     metrics: null,
     days: 7,
+    live: null,
+    liveOn: true,
+    liveMinutes: 30,
+    liveAt: null,
+    liveTimer: null,
+    hovLatency: null,
+    hovOutcomes: null,
+    hovPeriod: null,
     keys: [],
     newKeyAgent: '',
     newKeyShare: false,
@@ -434,6 +768,9 @@ function app() {
 
     async init() {
       const saved = sessionStorage.getItem('mcp-key');
+      document.addEventListener('visibilitychange', () => {
+        if (!document.hidden && this.authed && this.liveOn) this.loadLive();
+      });
       if (saved) { this.apiKey = saved; await this.login(); }
     },
 
@@ -446,12 +783,14 @@ function app() {
         sessionStorage.setItem('mcp-key', this.apiKey);
         this.authed = true;
         this.stats = await r.json();
-        await Promise.all([this.loadAgents(), this.loadMemories(), this.loadHistory(), this.loadProposals(), this.loadMetrics(), this.loadKeys()]);
+        await Promise.all([this.loadAgents(), this.loadMemories(), this.loadHistory(), this.loadProposals(), this.loadMetrics(), this.loadLive(), this.loadKeys()]);
+        this.startLive();
       } catch { this.loginError = 'Could not reach server.'; }
       finally { this.loggingIn = false; }
     },
 
     logout() {
+      this.stopLive();
       sessionStorage.removeItem('mcp-key');
       this.authed = false;
       this.apiKey = '';
@@ -481,6 +820,347 @@ function app() {
     async loadMetrics() {
       const r = await this.get('/api/metrics?days=' + this.days);
       this.metrics = r.ok ? await r.json() : null;
+    },
+
+    // Live: polled every few seconds, and only while the tab is visible
+    async loadLive() {
+      const r = await this.get('/api/live?minutes=' + this.liveMinutes);
+      if (!r.ok) return;
+      this.live = await r.json();
+      this.liveAt = Date.now();
+    },
+
+    startLive() {
+      this.stopLive();
+      if (!this.liveOn) return;
+      this.liveTimer = setInterval(() => { if (!document.hidden) this.loadLive(); }, 3000);
+    },
+
+    stopLive() {
+      if (this.liveTimer) clearInterval(this.liveTimer);
+      this.liveTimer = null;
+    },
+
+    toggleLive() {
+      this.liveOn = !this.liveOn;
+      if (this.liveOn) { this.loadLive(); this.startLive(); } else { this.stopLive(); }
+    },
+
+    ms(n) { return n == null ? '—' : Math.round(n) + ' ms'; },
+
+    sparkPath(values) {
+      const n = values.length;
+      if (n < 2) return '';
+      const max = Math.max(1, ...values);
+      let d = '';
+      values.forEach((v, i) => {
+        d += (i ? ' L' : 'M') + (i / (n - 1) * 100).toFixed(1) + ' ' + (21 - (v / max) * 19).toFixed(1);
+      });
+      return d;
+    },
+
+    sparkEnd(values) {
+      const max = Math.max(1, ...values);
+      return (21 - ((values[values.length - 1] || 0) / max) * 19).toFixed(1);
+    },
+
+    liveTiles() {
+      const l = this.live;
+      if (!l) return [];
+      const t = l.totals;
+      const ops = l.buckets.map(b => b.ops);
+      const searches = l.buckets.map(b => b.searches);
+      const errors = l.buckets.map(b => b.errors);
+      return [
+        { label: 'Requests', value: t.ops, help: 'Operations recorded in this window', path: this.sparkPath(ops), endY: this.sparkEnd(ops) },
+        { label: 'Searches', value: t.searches, help: 'Recalls that had a query', path: this.sparkPath(searches), endY: this.sparkEnd(searches) },
+        { label: 'Hit rate', value: this.pct(t.hit_rate), help: 'Searches that returned at least one confident match', path: '', endY: 0 },
+        { label: 'Typical', value: this.ms(t.p50_ms), help: 'Half of requests finish faster than this', path: '', endY: 0 },
+        { label: 'Slowest 5%', value: this.ms(t.p95_ms), help: '95% of requests finish faster than this', path: '', endY: 0 },
+        { label: 'Errors', value: t.errors, help: 'Failed operations in this window', path: this.sparkPath(errors), endY: this.sparkEnd(errors) },
+      ];
+    },
+
+    // Charts are plain SVG strings. Everything in them is a number or a time, never text from the API.
+    geom(n) {
+      const W = 720, H = 190, L = 42, R = 14, T = 10, B = 22;
+      const plotW = W - L - R, plotH = H - T - B;
+      return { W, H, L, R, T, B, plotW, plotH, band: plotW / Math.max(1, n), step: n > 1 ? plotW / (n - 1) : 0 };
+    },
+
+    niceMax(v) {
+      if (!v || v <= 0 || !isFinite(v)) return 1;
+      const p = Math.pow(10, Math.floor(Math.log10(v)));
+      const f = v / p;
+      return (f <= 1 ? 1 : f <= 2 ? 2 : f <= 5 ? 5 : 10) * p;
+    },
+
+    yFor(v, max, g) { return g.T + g.plotH * (1 - v / max); },
+
+    linePath(values, max, g) {
+      let d = '', open = false;
+      values.forEach((v, i) => {
+        if (v == null) { open = false; return; }
+        d += (open ? 'L' : 'M') + (g.L + i * g.step).toFixed(1) + ' ' + this.yFor(v, max, g).toFixed(1) + ' ';
+        open = true;
+      });
+      return d.trim();
+    },
+
+    dot(x, y, color) {
+      return '<circle cx="' + x.toFixed(1) + '" cy="' + y.toFixed(1) + '" r="4" fill="' + color + '" stroke="var(--bg)" stroke-width="2"></circle>';
+    },
+
+    gridlines(g, max) {
+      let s = '';
+      for (let k = 0; k <= 2; k++) {
+        const v = max * k / 2;
+        const y = this.yFor(v, max, g);
+        s += '<line class="grid-line" x1="' + g.L + '" x2="' + (g.W - g.R) + '" y1="' + y.toFixed(1) + '" y2="' + y.toFixed(1) + '"></line>';
+        s += '<text x="' + (g.L - 6) + '" y="' + (y + 3).toFixed(1) + '" text-anchor="end">' + Math.round(v) + '</text>';
+      }
+      return s;
+    },
+
+    axisLabels(buckets, g, center, bucketMs) {
+      const n = buckets.length;
+      if (!n) return '';
+      const stride = Math.max(1, Math.ceil((n - 1) / 4));
+      let s = '';
+      for (let i = 0; i < n; i += stride) {
+        const x = center ? g.L + i * g.band + g.band / 2 : g.L + i * g.step;
+        s += '<text x="' + x.toFixed(1) + '" y="' + (g.H - 6) + '" text-anchor="' + (i === 0 ? 'start' : 'middle') + '">' + this.tipTime(buckets[i].t, bucketMs) + '</text>';
+      }
+      return s;
+    },
+
+    latencySvg() {
+      const buckets = this.bucketsFor('latency');
+      if (!buckets.length) return '';
+      const g = this.geom(buckets.length);
+      const vals = [];
+      buckets.forEach(b => { if (b.p50_ms != null) vals.push(b.p50_ms); if (b.p95_ms != null) vals.push(b.p95_ms); });
+      const max = this.niceMax(Math.max(1, ...vals));
+      let s = this.gridlines(g, max);
+      s += '<path d="' + this.linePath(buckets.map(b => b.p50_ms), max, g) + '" fill="none" stroke="var(--chart-1)" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"></path>';
+      s += '<path d="' + this.linePath(buckets.map(b => b.p95_ms), max, g) + '" fill="none" stroke="var(--chart-2)" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"></path>';
+      s += this.axisLabels(buckets, g, false, 60000);
+      const b = buckets[this.hovLatency];
+      if (b) {
+        const x = g.L + this.hovLatency * g.step;
+        s += '<line class="crosshair" x1="' + x.toFixed(1) + '" x2="' + x.toFixed(1) + '" y1="' + g.T + '" y2="' + (g.T + g.plotH) + '"></line>';
+        if (b.p50_ms != null) s += this.dot(x, this.yFor(b.p50_ms, max, g), 'var(--chart-1)');
+        if (b.p95_ms != null) s += this.dot(x, this.yFor(b.p95_ms, max, g), 'var(--chart-2)');
+      }
+      return s;
+    },
+
+    stackSvg(buckets, bucketMs, hover) {
+      if (!buckets.length) return '';
+      const g = this.geom(buckets.length);
+      const max = this.niceMax(Math.max(1, ...buckets.map(b => b.hits + b.empty)));
+      const barW = Math.min(24, g.band * 0.6);
+      const base = g.T + g.plotH;
+      let s = this.gridlines(g, max);
+      s += '<line class="baseline" x1="' + g.L + '" x2="' + (g.W - g.R) + '" y1="' + base + '" y2="' + base + '"></line>';
+      buckets.forEach((b, i) => {
+        if (i === hover) {
+          s += '<rect x="' + (g.L + i * g.band).toFixed(1) + '" y="' + g.T + '" width="' + g.band.toFixed(1) + '" height="' + g.plotH + '" fill="rgba(255,255,255,0.05)" rx="3"></rect>';
+        }
+        const x = g.L + i * g.band + (g.band - barW) / 2;
+        const parts = [
+          [b.hits, 'var(--chart-ok)'],
+          [b.weak_only, 'var(--chart-warn)'],
+          [Math.max(0, b.empty - b.weak_only), 'var(--chart-bad)'],
+        ].filter(p => p[0] > 0);
+        let cum = 0;
+        parts.forEach(([v, color], idx) => {
+          const hFull = g.plotH * (v / max);
+          const yTop = base - g.plotH * ((cum + v) / max);
+          const gap = idx > 0 ? 2 : 0;
+          const rx = idx === parts.length - 1 ? 3 : 0;
+          s += '<rect x="' + x.toFixed(1) + '" y="' + (yTop + gap).toFixed(1) + '" width="' + barW.toFixed(1) + '" height="' + Math.max(1, hFull - gap).toFixed(1) + '" rx="' + rx + '" fill="' + color + '"></rect>';
+          cum += v;
+        });
+      });
+      s += this.axisLabels(buckets, g, true, bucketMs);
+      return s;
+    },
+
+    outcomesSvg() {
+      return this.stackSvg(this.bucketsFor('outcomes'), 60000, this.hovOutcomes);
+    },
+
+    periodSvg() {
+      const series = this.metrics && this.metrics.series;
+      return this.stackSvg(series ? series.buckets : [], series ? series.bucket_ms : 86400000, this.hovPeriod);
+    },
+
+    bucketsFor(which) {
+      if (which === 'period') return (this.metrics && this.metrics.series && this.metrics.series.buckets) || [];
+      return (this.live && this.live.buckets) || [];
+    },
+
+    setHover(which, i) {
+      if (which === 'latency') this.hovLatency = i;
+      else if (which === 'outcomes') this.hovOutcomes = i;
+      else this.hovPeriod = i;
+    },
+
+    hoverAt(e, which) {
+      const rect = e.currentTarget.getBoundingClientRect();
+      const buckets = this.bucketsFor(which);
+      if (!rect.width || !buckets.length) return;
+      const x = (e.clientX - rect.left) / rect.width * 720;
+      const g = this.geom(buckets.length);
+      const i = which === 'latency' ? Math.round((x - g.L) / (g.step || 1)) : Math.floor((x - g.L) / g.band);
+      this.setHover(which, Math.max(0, Math.min(buckets.length - 1, i)));
+    },
+
+    clearHover(which) { this.setHover(which, null); },
+
+    stepHover(which, delta) {
+      const buckets = this.bucketsFor(which);
+      const n = buckets.length;
+      if (!n) return;
+      const current = which === 'latency' ? this.hovLatency : which === 'outcomes' ? this.hovOutcomes : this.hovPeriod;
+      if (current == null && !delta) {
+        // Landing on the chart shows the newest bucket that has something in it, not an empty current minute
+        let last = n - 1;
+        while (last > 0 && !buckets[last].ops) last--;
+        this.setHover(which, last);
+        return;
+      }
+      const next = current == null ? (delta < 0 ? 0 : n - 1) : current + delta;
+      this.setHover(which, Math.max(0, Math.min(n - 1, next)));
+    },
+
+    // The box sits on the far side of the crosshair, so it never covers the point it describes
+    tipPct(which) {
+      const i = which === 'latency' ? this.hovLatency : which === 'outcomes' ? this.hovOutcomes : this.hovPeriod;
+      const buckets = this.bucketsFor(which);
+      if (i == null || !buckets.length) return 50;
+      const g = this.geom(buckets.length);
+      const x = which === 'latency' ? g.L + i * g.step : g.L + i * g.band + g.band / 2;
+      return Math.max(0, Math.min(100, x / g.W * 100));
+    },
+
+    tipLeft(which) {
+      const pct = this.tipPct(which);
+      return (pct < 50 ? Math.min(pct + 2.5, 52) : Math.max(pct - 2.5, 48)) + '%';
+    },
+
+    tipShift(which) {
+      return this.tipPct(which) < 50 ? 'translateX(0)' : 'translateX(-100%)';
+    },
+
+    latencyTip() {
+      const b = this.bucketsFor('latency')[this.hovLatency];
+      if (!b) return [];
+      return [
+        { name: 'Typical', value: this.ms(b.p50_ms), color: 'var(--chart-1)' },
+        { name: 'Slowest 5%', value: this.ms(b.p95_ms), color: 'var(--chart-2)' },
+        { name: 'Requests', value: b.ops, color: 'transparent' },
+      ];
+    },
+
+    outcomeTip() {
+      const b = this.bucketsFor('outcomes')[this.hovOutcomes];
+      return b ? this.outcomeRows(b) : [];
+    },
+
+    periodTip() {
+      const b = this.bucketsFor('period')[this.hovPeriod];
+      return b ? this.outcomeRows(b) : [];
+    },
+
+    outcomeRows(b) {
+      return [
+        { name: 'Matched', value: b.hits, color: 'var(--chart-ok)' },
+        { name: 'Weak only', value: b.weak_only, color: 'var(--chart-warn)' },
+        { name: 'Nothing', value: b.empty - b.weak_only, color: 'var(--chart-bad)' },
+        { name: 'Hit rate', value: this.pct(b.searches ? b.hits / b.searches : null), color: 'transparent' },
+      ];
+    },
+
+    tipTitle(which) {
+      const i = which === 'latency' ? this.hovLatency : which === 'outcomes' ? this.hovOutcomes : this.hovPeriod;
+      const b = this.bucketsFor(which)[i];
+      if (!b) return '';
+      const span = which === 'period' ? (this.metrics && this.metrics.series ? this.metrics.series.bucket_ms : 86400000) : 60000;
+      return this.tipTime(b.t, span);
+    },
+
+    tipTime(t, bucketMs) {
+      if (t == null) return '';
+      const span = bucketMs || 60000;
+      const d = new Date(t);
+      if (span < 3600000) return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+      if (span < 86400000) {
+        return d.toLocaleDateString([], { month: 'short', day: 'numeric' }) + ' ' + String(d.getHours()).padStart(2, '0') + ':00';
+      }
+      return d.toLocaleDateString([], { month: 'short', day: 'numeric' });
+    },
+
+    bucketName() {
+      const bm = this.metrics && this.metrics.series ? this.metrics.series.bucket_ms : 0;
+      if (!bm) return '';
+      if (bm < 3600000) return 'per minute';
+      if (bm < 86400000) return 'per ' + (bm / 3600000) + ' hours';
+      const days = bm / 86400000;
+      return days === 1 ? 'per day' : 'per ' + days + ' days';
+    },
+
+    chartLabel(which) {
+      if (which === 'latency') {
+        const t = this.live && this.live.totals;
+        if (!t) return 'Latency, no data yet';
+        return 'Latency per minute over the last ' + this.liveMinutes + ' minutes. Typical ' + this.ms(t.p50_ms) + ', slowest 5% ' + this.ms(t.p95_ms) + ', ' + t.errors + ' errors.';
+      }
+      const buckets = this.bucketsFor(which);
+      const sum = k => buckets.reduce((a, b) => a + (k === 'empty' ? b.empty - b.weak_only : b[k]), 0);
+      return 'Searches by outcome. ' + sum('hits') + ' matched, ' + sum('weak_only') + ' weak only, ' + sum('empty') + ' found nothing.';
+    },
+
+    opLabel(op) {
+      const names = {
+        recall_memories: 'recall', store_memory: 'store', start_session: 'session start',
+        get_memory: 'get memory', update_memory: 'update', delete_memory: 'delete',
+        update_working_state: 'working state', supersede_memory: 'supersede',
+        recall_feedback: 'feedback', consolidate_memories: 'consolidate',
+        proposal_apply: 'merge approved', proposal_reject: 'merge rejected', proposal_undo: 'merge undone',
+        maintenance: 'maintenance', list_agents: 'list agents', get_current_time: 'time',
+      };
+      return names[op] || op;
+    },
+
+    eventText(e) {
+      const d = e.detail || {};
+      let text = '';
+      if (d.error) text = String(d.error).slice(0, 100);
+      else if (d.query) text = '"' + String(d.query).slice(0, 70) + '"';
+      else if (d.task) text = '"' + String(d.task).slice(0, 70) + '"';
+      else if (d.stored === true) text = 'saved';
+      else if (d.duplicate) text = 'duplicate, not saved';
+      else if (d.helpful != null) text = d.helpful ? 'helpful' : 'not helpful';
+      else if (d.id) text = String(d.id);
+      return (e.agent_id ? e.agent_id + ' · ' : '') + text;
+    },
+
+    topHits() {
+      const list = (this.live && this.live.top_memories) || [];
+      return list.reduce((a, m) => Math.max(a, m.hits + m.weak), 0);
+    },
+
+    barPct(v, max) { return max > 0 ? Math.round((v / max) * 100) : 0; },
+
+    slowestOps() {
+      const ops = (this.metrics && this.metrics.operations) || [];
+      return ops.slice().sort((a, b) => (b.p95_ms || 0) - (a.p95_ms || 0)).slice(0, 8);
+    },
+
+    slowestHits() {
+      return this.slowestOps().reduce((a, o) => Math.max(a, o.p95_ms || 0), 0);
     },
 
     pct(n) { return n == null ? '—' : Math.round(n * 1000) / 10 + '%'; },
