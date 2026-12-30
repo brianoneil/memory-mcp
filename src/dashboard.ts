@@ -309,7 +309,7 @@ select { background: var(--surface2); color: var(--text); border: 1px solid var(
       <div class="panel-head">
         <h3>Live performance</h3>
         <div class="panel-tools">
-          <select aria-label="Live window" x-model.number="liveMinutes" @change="loadLive()" style="width:auto">
+          <select aria-label="Live window" x-model.number="liveMinutes" @change="liveWindow($event)" style="width:auto">
             <option value="15">Last 15 min</option>
             <option value="30">Last 30 min</option>
             <option value="60">Last 60 min</option>
@@ -319,7 +319,7 @@ select { background: var(--surface2); color: var(--text); border: 1px solid var(
       </div>
       <p class="live-status">
         <span class="pulse" :class="{ on: liveOn }"></span>
-        <span x-text="liveOn ? 'Updates every few seconds · ' + relTime(liveAt) : 'Paused · showing ' + relTime(liveAt)"></span>
+        <span x-text="liveOn ? (liveMode === 'socket' ? 'Pushed live · ' : 'Polled every few seconds · ') + relTime(liveAt) : 'Paused · showing ' + relTime(liveAt)"></span>
       </p>
 
       <div class="kpi-row">
@@ -758,6 +758,9 @@ function app() {
     liveMinutes: 30,
     liveAt: null,
     liveTimer: null,
+    liveSocket: null,
+    liveWatchdog: null,
+    liveMode: 'poll',
     hovLatency: null,
     hovOutcomes: null,
     hovPeriod: null,
@@ -769,7 +772,11 @@ function app() {
     async init() {
       const saved = sessionStorage.getItem('mcp-key');
       document.addEventListener('visibilitychange', () => {
-        if (!document.hidden && this.authed && this.liveOn) this.loadLive();
+        if (!this.authed) return;
+        if (document.hidden) { this.closeLive(); return; }
+        if (!this.liveOn) return;
+        this.connectLive();
+        this.loadLive();
       });
       if (saved) { this.apiKey = saved; await this.login(); }
     },
@@ -790,6 +797,7 @@ function app() {
     },
 
     logout() {
+      this.closeLive();
       this.stopLive();
       sessionStorage.removeItem('mcp-key');
       this.authed = false;
@@ -822,7 +830,8 @@ function app() {
       this.metrics = r.ok ? await r.json() : null;
     },
 
-    // Live: polled every few seconds, and only while the tab is visible
+    // Live: pushed from the hub over a WebSocket. Polling is the fallback, and the safety net if
+    // the hub ever goes quiet, so the panel is never worse than it was before the socket existed.
     async loadLive() {
       const r = await this.get('/api/live?minutes=' + this.liveMinutes);
       if (!r.ok) return;
@@ -830,10 +839,68 @@ function app() {
       this.liveAt = Date.now();
     },
 
+    async liveWindow(e) {
+      this.liveMinutes = Number(e.target.value) || 30;
+      await this.loadLive();
+      this.connectLive();
+    },
+
+    connectLive() {
+      this.closeLive();
+      if (!this.liveOn || !this.authed) return;
+      const scheme = location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const url = scheme + '//' + location.host + '/api/live/socket?minutes=' + this.liveMinutes;
+      // The key rides in the subprotocol: a WebSocket cannot carry an Authorization header.
+      // Backslashes are doubled because this whole script lives inside a template literal.
+      let token;
+      try { token = 'live-key.' + btoa(this.apiKey).replace(/\\+/g, '-').replace(/\\//g, '_').replace(/=+$/, ''); } catch { return; }
+      let socket;
+      try { socket = new WebSocket(url, ['live', token]); } catch { return; }
+      this.liveSocket = socket;
+      socket.onmessage = e => {
+        this.liveMode = 'socket';
+        this.live = JSON.parse(e.data);
+        this.liveAt = Date.now();
+      };
+      socket.onclose = () => {
+        if (this.liveSocket !== socket) return;
+        this.liveSocket = null;
+        this.liveMode = 'poll';
+        this.retryLive();
+      };
+      // Nothing arrived: try again rather than wait on a socket that never opens
+      this.liveWatchdog = setTimeout(() => { if (this.liveMode !== 'socket') this.connectLive(); }, 4000);
+    },
+
+    retryLive() {
+      if (this.liveWatchdog) clearTimeout(this.liveWatchdog);
+      this.liveWatchdog = setTimeout(() => {
+        this.liveWatchdog = null;
+        if (this.liveOn && this.authed) this.connectLive();
+      }, 4000);
+    },
+
+    closeLive() {
+      if (this.liveWatchdog) clearTimeout(this.liveWatchdog);
+      this.liveWatchdog = null;
+      const socket = this.liveSocket;
+      this.liveSocket = null;
+      this.liveMode = 'poll';
+      if (socket) {
+        socket.onclose = null;
+        socket.onmessage = null;
+        try { socket.close(); } catch { }
+      }
+    },
+
     startLive() {
       this.stopLive();
       if (!this.liveOn) return;
-      this.liveTimer = setInterval(() => { if (!document.hidden) this.loadLive(); }, 3000);
+      this.connectLive();
+      this.liveTimer = setInterval(() => {
+        if (document.hidden) return;
+        if (this.liveMode !== 'socket') this.loadLive();
+      }, 3000);
     },
 
     stopLive() {
@@ -843,7 +910,8 @@ function app() {
 
     toggleLive() {
       this.liveOn = !this.liveOn;
-      if (this.liveOn) { this.loadLive(); this.startLive(); } else { this.stopLive(); }
+      if (this.liveOn) { this.loadLive(); this.startLive(); }
+      else { this.closeLive(); this.stopLive(); }
     },
 
     ms(n) { return n == null ? '—' : Math.round(n) + ' ms'; },

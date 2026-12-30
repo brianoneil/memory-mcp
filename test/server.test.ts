@@ -474,6 +474,23 @@ describe('metrics', () => {
   });
 });
 
+test('the live socket refuses what it cannot serve', async () => {
+  const ctx = { waitUntil() {}, passThroughOnException() {} } as unknown as ExecutionContext;
+  const socket = (headers: Record<string, string>) =>
+    worker.fetch!(new Request('http://test/api/live/socket?minutes=30', { headers }), env, ctx);
+
+  // A plain GET is not a WebSocket upgrade
+  expect((await http('GET', '/api/live/socket')).status).toBe(426);
+  // The key is still required
+  expect((await http('GET', '/api/live/socket', undefined, null)).status).toBe(401);
+  // With no hub bound, the dashboard is told to poll instead
+  expect((await socket({ Upgrade: 'websocket', Authorization: 'Bearer admin-key' })).status).toBe(501);
+  // A browser sends the key as a subprotocol; 501 rather than 401 means it was understood
+  expect((await socket({ Upgrade: 'websocket', 'Sec-WebSocket-Protocol': 'live, live-key.YWRtaW4ta2V5' })).status).toBe(501);
+  // A wrong key in the subprotocol still gets nowhere
+  expect((await socket({ Upgrade: 'websocket', 'Sec-WebSocket-Protocol': 'live, live-key.bm90LXRoZS1rZXk' })).status).toBe(401);
+});
+
 test('dashboard script and expressions are valid JavaScript', async () => {
   const { text } = await http('GET', '/', undefined, null);
   const script = [...text.matchAll(/<script>([\s\S]*?)<\/script>/g)].at(-1)![1]!;

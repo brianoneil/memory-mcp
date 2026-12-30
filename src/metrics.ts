@@ -111,7 +111,8 @@ const LIVE_FEED = 30;
 export async function getLive(db: D1Database, minutes: number) {
   const now = Date.now();
   const bucketMs = 60_000;
-  const since = now - minutes * bucketMs;
+  // Buckets line up with the clock face, so nothing shifts under the chart between pushes
+  const since = Math.floor(now / bucketMs) * bucketMs - (minutes - 1) * bucketMs;
   const { results } = await db
     .prepare(`SELECT ts, op, agent_id, ok, latency_ms, detail FROM events WHERE ts >= ? ORDER BY ts DESC LIMIT ${LIVE_ROW_LIMIT}`)
     .bind(since)
@@ -164,7 +165,6 @@ export async function getLive(db: D1Database, minutes: number) {
 
   const settled = finish(total);
   return {
-    generated_at: now,
     window_minutes: minutes,
     bucket_ms: bucketMs,
     since,

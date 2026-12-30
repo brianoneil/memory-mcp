@@ -55,7 +55,9 @@ Every operation is recorded in the `events` table (90 days) and summarised in th
 - **Awaiting AI vectors** staying above 0: Workers AI trouble
 - **Suggestions approved**: whether the AI reviewer can be trusted
 
-The dashboard leads with a live panel. While the tab is visible it polls `GET /api/live?minutes=30` every three seconds and redraws latency per minute, search outcomes, the most recalled memories and a feed of what just happened. Everything below it covers the selected period, from `GET /api/metrics`, and its charts are per hour for a day and per day beyond that. Both endpoints read only the `events` table, so polling never touches a memory.
+The dashboard leads with a live panel. While the tab is visible it holds a WebSocket to a Durable Object (`LiveHub` in `src/hub.ts`), which re-reads the last few minutes once a second and pushes the result, so every viewer shares one query instead of each polling on its own. A tick that produces the same numbers as the last one sends nothing. With no viewer connected the hub holds no alarm and does no work. If the socket cannot open it falls back to `GET /api/live?minutes=30` every three seconds.
+
+The key travels base64url-encoded in the WebSocket subprotocol, because a browser cannot set an `Authorization` header on a WebSocket; it stays out of the URL. Everything below the panel covers the selected period, from `GET /api/metrics`, and its charts are per hour for a day and per day beyond that. All of it reads only the `events` table, so watching a dashboard never touches a memory.
 
 Charts are hand-built SVG: no chart library, one file, and the colours are the validated dark-mode steps recorded in `src/dashboard.ts` (`--chart-*` tokens). Every chart has a table view beside it, and `←`/`→` walk the series when a chart has keyboard focus.
 

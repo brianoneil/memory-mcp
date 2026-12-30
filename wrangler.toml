@@ -11,6 +11,15 @@ database_id = "ef3857f2-302c-47dc-b849-892f7b34f98c"
 [ai]
 binding = "AI"
 
+# Pushes live stats to the dashboard: one hub per window, one query a second while someone is watching
+[[durable_objects.bindings]]
+name = "LIVE"
+class_name = "LiveHub"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["LiveHub"]
+
 [triggers]
 # Housekeeping only: fills in missing vectors and prunes old metrics. Never changes memories.
 crons = ["30 3 * * *"]

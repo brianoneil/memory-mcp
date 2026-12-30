@@ -2,6 +2,8 @@ export interface Env {
   DB: D1Database;
   API_KEY: string;
   AI: Ai;
+  /** Absent when the hub is not bound: the dashboard then falls back to polling */
+  LIVE?: DurableObjectNamespace;
 }
 
 export type MemoryClass = 'long_term' | 'working_state';

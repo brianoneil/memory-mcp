@@ -15,6 +15,8 @@ import { pruneEvents, record } from './metrics.js';
 import { recall } from './search.js';
 import { Env, SCOPES, SOURCES, UserError, Viewer } from './types.js';
 
+export { LiveHub } from './hub.js';
+
 loadEncoder(encoderFile, transformer);
 
 // Safe to start before the key is verified, because they change nothing
@@ -277,6 +279,40 @@ function isReadOnly(body: unknown): boolean {
   return method === 'tools/call' && READ_ONLY.has(params?.name ?? '');
 }
 
+const LIVE_PROTOCOL = 'live';
+const LIVE_KEY_PREFIX = 'live-key.';
+const LIVE_WINDOWS = [15, 30, 60];
+
+/**
+ * A browser cannot set headers on a WebSocket, so the key travels base64url-encoded as a requested
+ * subprotocol. It stays out of the URL, and of logs and referrers, which is where a query string ends up.
+ */
+function withWebSocketKey(request: Request): Request {
+  const offered = (request.headers.get('Sec-WebSocket-Protocol') ?? '').split(',').map(p => p.trim());
+  const token = offered.find(p => p.startsWith(LIVE_KEY_PREFIX))?.slice(LIVE_KEY_PREFIX.length) ?? '';
+  // No key offered this way: fall through to the usual Authorization header, which tools can send
+  if (!token) return request;
+  const b64 = token.replace(/-/g, '+').replace(/_/g, '/');
+  let key = '';
+  try { key = atob(b64 + '=='.slice(0, (4 - (b64.length % 4)) % 4)); } catch { key = ''; }
+  const headers = new Headers(request.headers);
+  headers.set('Authorization', 'Bearer ' + key);
+  return new Request(request, { headers });
+}
+
+/** Hands the connection to the hub for this window. The hub pushes a fresh snapshot once a second. */
+async function liveSocket(request: Request, env: Env): Promise<Response> {
+  if (request.headers.get('Upgrade') !== 'websocket') return json({ error: 'This endpoint takes a WebSocket upgrade' }, 426);
+  const hub = env.LIVE;
+  if (!hub) return json({ error: 'Live push is not configured. Poll /api/live instead' }, 501);
+  const asked = parseInt(new URL(request.url).searchParams.get('minutes') ?? '', 10);
+  const minutes = LIVE_WINDOWS.includes(asked) ? asked : 30;
+  const upgraded = await hub.get(hub.idFromName('live-' + minutes)).fetch(request);
+  if (upgraded.status !== 101) return upgraded;
+  // The browser drops the connection unless the server echoes a protocol it offered
+  return new Response(null, { status: 101, webSocket: upgraded.webSocket!, headers: { 'Sec-WebSocket-Protocol': LIVE_PROTOCOL } });
+}
+
 async function handleMcp(request: Request, body: unknown, env: Env, ctx: ExecutionContext, who: Identity): Promise<Response> {
   // Many MCP clients omit the Accept header
   const headers = new Headers(request.headers);
@@ -301,12 +337,14 @@ export default {
 
     if (!pathname.startsWith('/api/') && pathname !== '/mcp') return new Response('Not Found', { status: 404 });
 
-    const { assumed, verified } = await authenticate(request, env);
+    const socketPath = pathname === '/api/live/socket';
+    const { assumed, verified } = await authenticate(socketPath ? withWebSocketKey(request) : request, env);
 
     if (pathname.startsWith('/api/')) {
       const who = await verified;
       if (!who) return json({ error: 'Unauthorized' }, 401);
       if (!who.admin) return json({ error: 'The REST API needs the admin key' }, 403);
+      if (socketPath) return liveSocket(request, env);
       return (await handleApi(request, env, pathname)) ?? json({ error: 'Not found' }, 404);
     }
 
