@@ -365,6 +365,7 @@ select { background: var(--surface2); color: var(--text); border: 1px solid var(
             <div x-show="!fullMem[m.id]" style="color:var(--muted);font-size:.8rem">Loading…</div>
             <div x-show="fullMem[m.id]">
               <div class="mem-content" x-text="fullMem[m.id]?.content"></div>
+              <div class="mem-content" x-show="fullMem[m.id]?.exchange" style="border-left:2px solid var(--border);padding-left:.75rem" x-text="fullMem[m.id]?.exchange"></div>
               <div class="mem-actions">
                 <button class="btn btn-ghost btn-sm" @click="copyId(m.id)">Copy ID</button>
                 <button class="btn btn-danger btn-sm" @click="deleteMem(m.id)">Delete</button>

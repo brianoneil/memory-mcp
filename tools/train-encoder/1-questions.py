@@ -1,14 +1,21 @@
-# Downloads public questions to <dir>/q.json. usage: 1-questions.py <dir>
-import sys,random
-from huggingface_hub import HfApi,hf_hub_download
-import pyarrow.parquet as pq, json
-D=sys.argv[1]; api=HfApi(); out=[]
-for repo in ['sentence-transformers/gooaq','sentence-transformers/natural-questions','sentence-transformers/squad','sentence-transformers/quora-duplicates','sentence-transformers/hotpotqa']:
-    try:
-        i=api.dataset_info(repo); fs=[f.rfilename for f in i.siblings if f.rfilename.endswith('.parquet')]
-        fs=[f for f in fs if 'triplet' not in f] or fs
-        t=pq.read_table(hf_hub_download(repo,fs[0],repo_type='dataset')); col=t.column_names[0]
-        x=list({str(q).strip() for q in t[col].to_pylist() if 8<len(str(q))<250}); random.Random(1).shuffle(x); out.append(x[:{'sentence-transformers/gooaq':40000}.get(repo,22000)])
-        print(repo,(i.card_data or {}).get('license'),fs[0],col,len(x),x[:2],flush=True)
-    except Exception as e: print(repo,'ERR',str(e)[:150],flush=True)
-q=list(dict.fromkeys(sum(out,[]))); random.Random(2).shuffle(q); json.dump(q[:100000],open(D+'/q.json','w')); print(len(q[:100000]))
+"""Downloads public questions to <dir>/questions.json, to teach the encoder to copy EmbeddingGemma on any subject.
+usage: 1-questions.py <dir>"""
+import json, random, sys
+from huggingface_hub import HfApi, hf_hub_download
+import pyarrow.parquet as pq
+
+SOURCES = {'gooaq': 40000, 'natural-questions': 22000, 'squad': 22000, 'quora-duplicates': 22000, 'hotpotqa': 22000}
+
+api, questions = HfApi(), []
+for name, most in SOURCES.items():
+    repo = f'sentence-transformers/{name}'
+    info = api.dataset_info(repo)
+    files = [f.rfilename for f in info.siblings if f.rfilename.endswith('.parquet')]
+    table = pq.read_table(hf_hub_download(repo, next((f for f in files if 'triplet' not in f), files[0]), repo_type='dataset'))
+    found = sorted({str(q).strip() for q in table[table.column_names[0]].to_pylist() if 8 < len(str(q)) < 250})
+    random.Random(1).shuffle(found)
+    questions += found[:most]
+    print(repo, 'licence:', (info.card_data or {}).get('license'), len(found[:most]))
+questions = list(dict.fromkeys(questions))
+random.Random(2).shuffle(questions)
+json.dump(questions[:100000], open(f'{sys.argv[1]}/questions.json', 'w'))

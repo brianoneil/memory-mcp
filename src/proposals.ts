@@ -37,7 +37,7 @@ type ProposalRow = Omit<Proposal, 'sources' | 'tags' | 'metadata'> & {
 };
 
 const MEMORY_COLUMNS =
-  'id, agent_id, content, summary, tags, importance, memory_class, metadata, created_at, updated_at, ' +
+  'id, agent_id, content, summary, exchange, tags, importance, memory_class, metadata, created_at, updated_at, ' +
   'scope, scope_id, source, valid_from, superseded_by, superseded_at';
 
 // True when every source still exists, is current, and is unedited since the AI read it.
@@ -171,7 +171,10 @@ export async function applyProposal(db: D1Database, id: string): Promise<Resolve
     db.prepare(`DELETE FROM memories WHERE id IN (${sourceIds}) AND ${claimed}`).bind(id, id, mergedId),
     db.prepare(
       `INSERT INTO memories (${MEMORY_COLUMNS})
-       SELECT merged_id, agent_id, content, summary, tags, importance, 'long_term', metadata, memory_created_at, resolved_at,
+       SELECT merged_id, agent_id, content, summary,
+              COALESCE((SELECT substr(group_concat(exchange, char(10)), 1, 20000) FROM memories_archive
+                        WHERE proposal_id = consolidation_proposals.id AND exchange <> ''), ''),
+              tags, importance, 'long_term', metadata, memory_created_at, resolved_at,
               scope, scope_id, 'consolidated', NULL, NULL, NULL
        FROM consolidation_proposals WHERE id = ? AND merged_id = ?`
     ).bind(id, mergedId),

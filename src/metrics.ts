@@ -1,5 +1,5 @@
 import { ulid } from 'ulid';
-import { EMBED_MODEL } from './embed.js';
+import { VECTORS } from './embed.js';
 
 const MS_PER_DAY = 86_400_000;
 const RETENTION_DAYS = 90;
@@ -76,7 +76,7 @@ export async function getMetrics(db: D1Database, days: number) {
                 SELECT j.value FROM events e, json_each(e.detail, '$.ids') j
                 WHERE e.op IN ('recall_memories', 'start_session') AND e.ts >= ?)) AS not_recalled
        FROM memories`
-    ).bind(EMBED_MODEL, since),
+    ).bind(VECTORS, since),
     db.prepare(`SELECT scope, COUNT(*) AS count FROM memories WHERE superseded_by IS NULL GROUP BY scope`),
     db.prepare(`SELECT importance, COUNT(*) AS count FROM memories WHERE superseded_by IS NULL GROUP BY importance`),
     db.prepare(`SELECT kind, status, COUNT(*) AS count FROM consolidation_proposals WHERE created_at >= ? GROUP BY kind, status`).bind(since),

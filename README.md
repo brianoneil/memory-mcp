@@ -22,7 +22,7 @@ An agent key can only act as its own agent. It cannot use the dashboard, approve
 |---|---|
 | `start_session` | Call first: where you left off, what always matters, what bears on this task |
 | `recall_memories` | Search by meaning and keywords |
-| `store_memory` | Save one lasting fact. Flags similar memories so outdated ones can be retired |
+| `store_memory` | Save one lasting fact, with the `exchange` it came from. Flags similar memories so outdated ones can be retired |
 | `supersede_memory` | Retire an outdated fact but keep it as history |
 | `update_working_state` | Save what you are doing now, one slot per `session_id` |
 | `get_memory`, `update_memory`, `delete_memory` | Full content, corrections, removal |
@@ -31,14 +31,15 @@ An agent key can only act as its own agent. It cannot use the dashboard, approve
 
 **Visibility** (`scope`): `agent` (default, only the author), `session` (only that conversation), `project` (every agent that passes the same `project`), `shared` (everyone). Only the author can change a memory. Project names are not secret: any agent can pass any project name.
 
+**Exchange**: the words a memory came from, usually the message that stated it and the one before. Search reads them along with the fact, and `get_memory` returns them. This matters: a one-line fact leaves out details people later ask about, and on the benchmark the right memory is in the top five for 90% of questions with the exchange and 83% without. It also means conversation text is stored, readable by whoever can see the memory, so agents are told to leave secrets out. It is optional.
+
 **Importance** (1–5): 4 and 5 load at every session start. In search it only breaks near-ties, so an important but unrelated memory never outranks the right answer.
 
-**Search**: vectors plus BM25 keywords. If nothing clears the relevance cutoff, `results` is empty and the closest few are returned as `weak_matches`. Searching never calls an AI service:
+**Search** scores every memory the agent can see on meaning, keywords, names and dates ("in May 2023"), and pushes down results that repeat a better one. If nothing clears the relevance cutoff, `results` is empty and the closest few are returned as `weak_matches`. Searching never calls an AI service:
 
-- The query is turned into a vector inside the worker by a small model (`src/encoder.bin`) trained to copy EmbeddingGemma. It is English only, and a little less accurate than the real model; see `eval/results.json`.
+- A small transformer (`src/encoder.bin`, run by `src/transformer.wasm`) reads the question inside the worker in a few milliseconds, while D1 looks up keywords. It gives two vectors: one to compare with the memories' EmbeddingGemma vectors, and one to compare with vectors it made for the memories itself. It is English only. See `tools/train-encoder`.
 - Each worker instance keeps a copy of the memories an agent can see. Every search asks D1 what changed since that copy, in the same trip as the keyword search, so results are never stale.
-- A new memory is saved at once with an approximate vector and is searchable immediately. EmbeddingGemma replaces that vector in the background, or in the daily job if Workers AI is down.
-
+- A new memory is saved at once with an approximate vector made from the fact alone, and is searchable immediately. Full vectors, which include the exchange, replace it in the background, or in the daily job if Workers AI is down.
 
 **Consolidation** compares similar pairs with Clef 2, a Workers AI decision model, and uses Llama 3.3 only to write merged text. It never edits memories. Suggestions wait in the dashboard; approving one archives the originals, and it can be undone.
 
@@ -58,15 +59,16 @@ Every operation is recorded in the `events` table (90 days) and summarised in th
 npm test                  # real local D1, fake AI
 npm run typecheck
 npm run eval -- --quick   # search quality with the real models, about 30 seconds
-npm run eval              # adds the LoCoMo benchmark, several minutes; writes eval/results.json
+npm run eval -- --tuning  # adds the LoCoMo tuning conversations, two minutes
+npm run eval              # adds the held-out ones, four minutes; writes eval/results.json
 npx tsx test/e2e.mts https://<worker> <admin key file>   # live check, cleans up after itself
 npm run backup            # memories to backups/ (not in git)
 ```
 
-Run the eval before and after changing anything in `src/search.ts`. LoCoMo conversations 0–1 are for tuning; do not tune against 2–9, or the held-out score stops meaning anything. LoCoMo is CC BY-NC 4.0 and is downloaded, not included.
+Run the eval before and after changing anything in `src/search.ts`. LoCoMo conversations 0–4 are for tuning; do not tune against 5–9, or the held-out score stops meaning anything. A few questions decide each percentage point, so do not chase small differences. LoCoMo is CC BY-NC 4.0 and is downloaded, not included.
 
 Deploy with `npx wrangler d1 migrations apply memory-mcp-v2 --remote`, then `npx wrangler deploy`.
 
 ## Limits
 
-Each search compares the 10,000 most recently updated memories the agent can see; older ones are still found by keyword. Past that scale, move vectors to Vectorize behind `src/search.ts`. The first search on a new worker instance is slower because it loads that copy. After restoring D1 to an earlier point in time, redeploy so no instance keeps a newer copy.
+Each search compares the 10,000 most recently updated memories the agent can see; older ones are still found by keyword. Past that scale, move vectors to Vectorize behind `src/search.ts`. The first request to a new worker instance takes about half a second, because the encoder makes the worker 35 MB; the first search there also loads that copy. After restoring D1 to an earlier point in time, redeploy so no instance keeps a newer copy.

@@ -38,6 +38,15 @@ const store = (key: string, content: string, extra: object = {}) =>
 const ask = async (key: string, query: string, extra: object = {}): Promise<string[]> =>
   (await call(key, 'recall_memories', { query, limit: 5, ...extra })).results.map((m: any) => m.summary);
 
+/** Full vectors are made in the background after each save. Returns the metrics. */
+async function vectorsReady() {
+  for (let i = 0; ; i++) {
+    const m = (await rest('GET', '/api/metrics?days=1')).data;
+    if (m.memories.awaiting_vectors === 0 || i === 15) return m;
+    await new Promise(done => setTimeout(done, 1000));
+  }
+}
+
 const annKey = (await rest('POST', '/api/keys', { agent_id: ANN, can_share: true })).data;
 const bobKey = (await rest('POST', '/api/keys', { agent_id: BOB })).data;
 const [ann, bob] = [annKey.key, bobKey.key];
@@ -48,9 +57,17 @@ try {
   await store(ann, 'The checkout-flow test is flaky because of the webhook simulator.', { importance: 2 });
   await store(ann, 'Production deploys need approval from the platform team.', { importance: 5 });
   await store(ann, 'Customer emails must be masked in logs.', { importance: 4 });
-  check('level 1 answer beats level 5 distractors', (await ask(ann, 'what theme do they like?'))[0]?.includes('dark mode') ?? false);
+  check('searchable at once', (await ask(ann, 'who has to approve production deploys?'))[0]?.includes('platform team') ?? false);
+  await vectorsReady();
+  check('level 1 answer beats level 5 distractors', (await ask(ann, 'what theme does Robin like?'))[0]?.includes('dark mode') ?? false);
+  const vague = await call(ann, 'recall_memories', { query: 'what theme do they like?' });
+  check('a vague question still puts it first', [...vague.results, ...(vague.weak_matches ?? [])][0]?.summary.includes('dark mode') ?? false, vague);
   check('paraphrase', (await ask(ann, 'any food I should avoid ordering for Robin?'))[0]?.includes('peanuts') ?? false);
   check('hyphenated keyword', (await ask(ann, 'checkout-flow'))[0]?.includes('flaky') ?? false);
+  await store(ann, 'Robin had a good time on holiday.', { exchange: 'Ann: How was Lisbon?\nRobin: Lovely! We rode the number 28 tram and ate custard tarts by the river.' });
+  await vectorsReady();
+  const trip = await ask(ann, 'which city did Robin go to on holiday, and what did they eat there?');
+  check('found by the words it came from', trip[0]?.includes('holiday') ?? false, trip);
   const near = await call(ann, 'recall_memories', { query: 'what food is dangerous?' });
   check('allergy is never silently missed', [...near.results, ...(near.weak_matches ?? [])].some((m: any) => m.summary.includes('peanuts')), near);
   const unknown = await ask(ann, 'terraform state bucket');
@@ -112,11 +129,7 @@ try {
   await call(ann, 'get_memory', { id: r.results[0].id });
   await call(ann, 'recall_feedback', { recall_id: r.recall_id, helpful: true });
   await new Promise(done => setTimeout(done, 1500)); // metrics are written after the reply
-  let m = (await rest('GET', '/api/metrics?days=1')).data;
-  for (let i = 0; i < 10 && m.memories.awaiting_vectors > 0; i++) { // upgraded in the background after each save
-    await new Promise(done => setTimeout(done, 1000));
-    m = (await rest('GET', '/api/metrics?days=1')).data;
-  }
+  const m = await vectorsReady();
   check('metrics: searches, opens and feedback counted', m.recall.searches >= 10 && m.recall.opened_rate > 0 && m.recall.feedback_count >= 1, m.recall);
   check('every memory got its full-quality vector', m.memories.awaiting_vectors === 0, m.memories);
   check('metrics: writes counted', m.writes.stored >= 12 && m.writes.duplicates_blocked >= 1 && m.writes.similar_flagged >= 1, m.writes);

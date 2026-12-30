@@ -7,7 +7,7 @@ const CACHE = 'eval/.cache';
 
 export function loadEncoderFile() {
   const b = readFileSync('src/encoder.bin');
-  loadEncoder(b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength) as ArrayBuffer);
+  loadEncoder(b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength) as ArrayBuffer, new WebAssembly.Module(readFileSync('src/transformer.wasm')));
 }
 
 /** Local throwaway D1 plus the real Workers AI, with AI replies cached on disk so reruns are fast and repeatable. */
@@ -53,7 +53,7 @@ export async function pool<T, R>(items: T[], size: number, fn: (item: T, i: numb
   return out;
 }
 
-export interface Locomo { id: string; facts: { id: string; text: string; evidence: string[] }[]; questions: { q: string; evidence: string[] }[] }
+export interface Locomo { id: string; facts: { id: string; text: string; exchange: string; at: number; evidence: string[] }[]; questions: { q: string; evidence: string[] }[] }
 
 /** LoCoMo (Maharana et al. 2024, CC BY-NC 4.0). Downloaded on first use, never committed. */
 export async function locomo(): Promise<Locomo[]> {
@@ -66,9 +66,22 @@ export async function locomo(): Promise<Locomo[]> {
   }
   const raw = JSON.parse(readFileSync(file, 'utf8')) as any[];
   return raw.map((conv, ci) => {
+    // What was said, and when: the message each fact came from and the one before it, as an agent would save them
+    const turns = new Map<string, { said: string; before: string; at: number }>();
+    for (const [session, said] of Object.entries(conv.conversation as Record<string, any>)) {
+      if (!Array.isArray(said)) continue;
+      const at = Date.parse(conv.conversation[`${session}_date_time`].replace(/^.* on (\d+) (\w+), (\d+)$/, '$1 $2 $3 UTC'));
+      const lines = said.map(t => `${t.speaker}: ${t.text}${t.blip_caption ? ` [shares ${t.blip_caption}]` : ''}`);
+      said.forEach((t, i) => turns.set(t.dia_id, { said: lines[i]!, before: lines[i - 1] ?? '', at }));
+    }
     const facts = Object.values(conv.observation as Record<string, Record<string, [string, string | string[]][]>>)
       .flatMap(session => Object.values(session).flat())
-      .map(([text, ev], i) => ({ id: `L${ci}-${i}`, text, evidence: [ev].flat().map(String) }));
+      .map(([text, ev], i) => {
+        const evidence = [ev].flat().map(String);
+        const from = evidence.flatMap(e => turns.get(e) ?? []);
+        const exchange = [from[0]?.before, ...from.map(t => t.said)].filter(Boolean).join('\n');
+        return { id: `L${ci}-${i}`, text, exchange, at: from[0]?.at ?? 0, evidence };
+      });
     const covered = new Set(facts.flatMap(f => f.evidence));
     // Category 5 is adversarial (premise is false). Skip questions whose evidence never became a fact.
     const questions = (conv.qa as any[])

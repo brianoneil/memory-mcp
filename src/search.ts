@@ -1,21 +1,26 @@
-import { similarity } from './embed.js';
-import { encode } from './encoder.js';
-import { CachedMemory, COLUMNS, Clause, cosine, toCached, visibleMemories, visibleTo } from './snapshot.js';
+import { AskedDate, askedDate, dateMatch } from './dates.js';
+import { Encoded, Packed, cosines, encode, pause } from './encoder.js';
+import { CachedMemory, COLUMNS, Clause, toCached, visibleMemories, visibleTo } from './snapshot.js';
 import { MemoryClass, Scope, Source, Viewer } from './types.js';
 
 const MS_PER_DAY = 86_400_000;
 
 // Tuned with `npm run eval`; change these only with a before/after run.
-const KEYWORD_WEIGHT = 0.2;
-const KEYWORD_HALF = 8;          // bm25 score that earns half the keyword weight
+const OWN_WEIGHT = 0.4;          // the in-worker encoder's own opinion, next to EmbeddingGemma's
+const KEYWORD_WEIGHT = 1;
+const KEYWORD_HALF = 30;         // bm25 score that earns half the keyword weight
+const NAME_WEIGHT = 0.05;        // the memory is about the person or thing named in the question
+const DATE_WEIGHT = 0.2;
 const IMPORTANCE_WEIGHT = 0.02;  // per step from 3: a tie-breaker, never enough to beat relevance
 const STALE_PER_DAY = 0.005;     // working_state only
 const STALE_MAX = 0.1;
-export const MIN_SCORE = 0.25;   // below this, a match is not confident
-const WEAK_SCORE = 0.15;         // floor for the "closest we have" fallback
-const WEAK_LIMIT = 3;
-const KEYWORD_CANDIDATES = 50;
-const SIMILAR_SHORTLIST = 20;
+const REPEAT_WEIGHT = 0.1;       // pushes down results that mostly repeat a better one
+const REPEAT_FLOOR = 0.6;        // similarity where that starts
+const REORDERED = 25;            // only the top of the list is worth reordering
+export const MIN_SCORE = 0.48;   // the best match must reach this, or nothing is confident
+const WEAK_SCORE = 0.3;          // floor for everything else that is returned
+const WEAK_LIMIT = 5;
+const KEYWORD_CANDIDATES = 400;
 
 export interface RecallParams {
   viewer: Viewer;
@@ -65,9 +70,13 @@ export function toFtsQuery(q: string): string {
 
 export async function recall(db: D1Database, p: RecallParams): Promise<RecallResult> {
   const query = p.query?.trim();
-  const fts = query ? toFtsQuery(query) : '';
-  const { memories, extra } = await visibleMemories(db, p.viewer, p.cross_agent, fts ? [keywordSearch(db, p, fts)] : []);
-  return query ? search(memories, p, query, extra[0]?.results ?? []) : { results: browse(memories, p) };
+  if (!query) return { results: browse((await visibleMemories(db, p.viewer, p.cross_agent)).memories, p) };
+  const reading = visibleMemories(db, p.viewer, p.cross_agent, [keywordSearch(db, p, query)]);
+  reading.catch(() => {}); // reported when awaited below
+  await pause(); // so the encoding below happens while the database works
+  const encoded = encode(query, 'query');
+  const { memories, extra } = await reading;
+  return search(memories, p, query, encoded, await withOlder(db, memories, extra[0]!.results));
 }
 
 /** Most important first, for listing without a question. */
@@ -81,49 +90,97 @@ export function browse(memories: Map<string, CachedMemory>, p: RecallParams): Re
     .map(m => present(m));
 }
 
-type KeywordHit = Parameters<typeof toCached>[0] & { bm25: number };
+export interface KeywordHit { id: string; bm25: number; memory?: CachedMemory }
+
+/** Keyword hits beyond the in-memory limit still need their details. Only very large accounts have any. */
+export async function withOlder(db: D1Database, memories: Map<string, CachedMemory>, hits: KeywordHit[]): Promise<KeywordHit[]> {
+  const missing = hits.filter(h => !memories.has(h.id)).slice(0, 50);
+  if (missing.length === 0) return hits;
+  const { results } = await db.prepare(
+    `SELECT ${COLUMNS}, NULL AS vector, NULL AS own, NULL AS fact FROM memories m WHERE id IN (SELECT value FROM json_each(?))`
+  ).bind(JSON.stringify(missing.map(h => h.id))).all<Parameters<typeof toCached>[0]>();
+  const found = new Map(results.map(r => [r.id, toCached(r)]));
+  return hits.map(h => ({ ...h, memory: found.get(h.id) }));
+}
+
+const NOT_NAMES = new Set(('What When Where Who Whom Whose Why How Which Did Does Do Is Are Was Were Has Have Had Would Could Can Should Will ' +
+  'The A An In On At If And Or Of For To With').split(' '));
+const namesIn = (q: string) => [...new Set(q.match(/(?<![\p{L}\p{N}])\p{Lu}\p{L}+/gu) ?? [])].filter(w => !NOT_NAMES.has(w));
+
+/** How well each memory answers the question, before keywords, importance and age. */
+function relevance(memories: CachedMemory[], query: string, q: Encoded): Float32Array {
+  const names = namesIn(query), asked = askedDate(query);
+  const scores = cosines(q.gemma, memories.map(m => m.vector));
+  const own = cosines(q.own, memories.map(m => m.own));
+  memories.forEach((m, i) => {
+    scores[i]! += OWN_WEIGHT * (m.own ? own[i]! : scores[i]!);
+    if (names.length) scores[i]! += (NAME_WEIGHT * names.filter(n => m.summary.includes(n)).length) / names.length;
+    if (asked) scores[i]! += DATE_WEIGHT * dateMatch(asked, m.created_at);
+  });
+  return scores;
+}
 
 export function search(
-  memories: Map<string, CachedMemory>, p: RecallParams, query: string, keywordHits: KeywordHit[]
+  memories: Map<string, CachedMemory>, p: RecallParams, query: string, encoded: Encoded | null, keywordHits: KeywordHit[]
 ): RecallResult {
   const scored = new Map<string, { m: CachedMemory; score: number }>();
-  const queryVector = encode(query);
-  if (queryVector) {
-    for (const m of memories.values()) {
-      if (m.vector && matches(m, p)) scored.set(m.id, { m, score: cosine(queryVector, m) });
-    }
+  if (encoded) {
+    const candidates = [...memories.values()].filter(m => m.vector && matches(m, p));
+    const scores = relevance(candidates, query, encoded);
+    candidates.forEach((m, i) => scored.set(m.id, { m, score: scores[i]! }));
   }
   for (const hit of keywordHits) {
     const boost = KEYWORD_WEIGHT * (hit.bm25 / (hit.bm25 + KEYWORD_HALF));
     const known = scored.get(hit.id);
+    const m = hit.memory ?? memories.get(hit.id);
     if (known) known.score += boost;
-    // Beyond the in-memory limit there is no vector to judge a keyword match against, so let it through
-    else scored.set(hit.id, { m: memories.get(hit.id) ?? toCached(hit), score: MIN_SCORE + boost });
+    // Without a vector there is nothing to judge a keyword match against, so let it through
+    else if (m) scored.set(hit.id, { m, score: MIN_SCORE + boost });
   }
 
   // Silently missing something like an allergy is worse than showing a doubtful match, so if
   // nothing is confident, offer the closest few separately and let the caller judge.
   const sorted = [...scored.values()].filter(x => x.score >= WEAK_SCORE).sort((a, b) => b.score - a.score);
-  const confident = sorted.filter(x => x.score >= MIN_SCORE);
+  const confident = sorted.length > 0 && sorted[0]!.score >= MIN_SCORE;
   const now = Date.now();
-  const ranked = (confident.length ? confident.slice(0, p.limit + 30) : sorted.slice(0, WEAK_LIMIT))
+  const ranked = sorted.slice(0, confident ? p.limit + 30 : WEAK_LIMIT)
     .map(({ m, score }) => {
       const staleness = m.memory_class === 'working_state'
         ? Math.min(STALE_MAX, STALE_PER_DAY * ((now - m.updated_at) / MS_PER_DAY)) : 0;
       return { m, score: score + IMPORTANCE_WEIGHT * (m.importance - 3) - staleness };
     })
-    .sort((a, b) => b.score - a.score)
-    .slice(0, p.limit)
-    .map(({ m, score }) => present(m, score));
+    .sort((a, b) => b.score - a.score);
+  const results = spread(ranked, p.limit).map(({ m, score }) => present(m, score));
 
-  if (confident.length) return { results: ranked };
-  return { results: [], ...(ranked.length ? { weak_matches: ranked } : {}) };
+  if (confident) return { results };
+  return { results: [], ...(results.length ? { weak_matches: results } : {}) };
 }
 
-export function keywordSearch(db: D1Database, p: RecallParams, fts: string): D1PreparedStatement {
+/** Best first, but a memory that mostly repeats one already chosen gives way to a similar-scoring one that adds something. */
+function spread<T extends { m: CachedMemory; score: number }>(ranked: T[], limit: number): T[] {
+  const left = ranked.slice(0, REORDERED).map(x => ({ x, repeat: 0 }));
+  const out: T[] = [];
+  while (left.length && out.length < limit) {
+    let best = 0;
+    for (let i = 1; i < left.length; i++) {
+      if (left[i]!.x.score - REPEAT_WEIGHT * left[i]!.repeat > left[best]!.x.score - REPEAT_WEIGHT * left[best]!.repeat) best = i;
+    }
+    const { x } = left.splice(best, 1)[0]!;
+    out.push(x);
+    if (!x.m.vector) continue;
+    const alike = cosines(unpacked(x.m.vector), left.map(l => l.x.m.vector));
+    left.forEach((l, i) => { l.repeat = Math.max(l.repeat, alike[i]! - REPEAT_FLOOR); });
+  }
+  return [...out, ...ranked.slice(REORDERED)].slice(0, limit);
+}
+const unpacked = ({ v, scale }: Packed) => Float32Array.from(v, x => x * scale);
+
+export function keywordSearch(db: D1Database, p: RecallParams, query: string): D1PreparedStatement {
+  const fts = toFtsQuery(query);
+  if (!fts) return db.prepare(`SELECT id, 0 AS bm25 FROM memories WHERE 0`);
   const where = buildFilter(p);
   return db.prepare(
-    `SELECT ${COLUMNS}, NULL AS vector, -bm25(memories_fts) AS bm25
+    `SELECT m.id, -bm25(memories_fts) AS bm25
      FROM memories_fts JOIN memories m ON m.rowid = memories_fts.rowid
      WHERE memories_fts MATCH ? AND ${where.sql} ORDER BY bm25 DESC LIMIT ${KEYWORD_CANDIDATES}`
   ).bind(fts, ...where.args);
@@ -170,27 +227,15 @@ function present(r: CachedMemory, score?: number): RecalledMemory {
   };
 }
 
-/**
- * Existing current memories at the same level that say something close to this. Stored vectors come from
- * a different model than `v`, which is fine for ranking but blurry for "are these the same?", so the
- * nearest few are re-encoded and compared like with like.
- */
+/** Existing current memories at the same level that say something close to this. Compares facts, not where they came from. */
 export function findSimilar(
-  memories: Map<string, CachedMemory>, v: Float32Array, at: { agent_id: string; scope: Scope; scope_id: string }, minSimilarity: number
+  memories: Map<string, CachedMemory>, fact: Float32Array, at: { agent_id: string; scope: Scope; scope_id: string }, minSimilarity: number
 ): { id: string; summary: string; similarity: number }[] {
-  const nearest = [];
-  for (const m of memories.values()) {
-    if (!m.vector || m.superseded_by || m.memory_class !== 'long_term') continue;
-    if (m.agent_id !== at.agent_id || m.scope !== at.scope || m.scope_id !== at.scope_id) continue;
-    nearest.push({ m, score: cosine(v, m) });
-  }
-  return nearest
-    .sort((a, b) => b.score - a.score)
-    .slice(0, SIMILAR_SHORTLIST)
-    .map(({ m }) => {
-      const own = encode(m.summary);
-      return { id: m.id, summary: m.summary, similarity: own ? Math.round(similarity(v, own) * 100) / 100 : 0 };
-    })
+  const candidates = [...memories.values()].filter(m => m.fact && !m.superseded_by && m.memory_class === 'long_term' &&
+    m.agent_id === at.agent_id && m.scope === at.scope && m.scope_id === at.scope_id);
+  const similarity = cosines(fact, candidates.map(m => m.fact));
+  return candidates
+    .map((m, i) => ({ id: m.id, summary: m.summary, similarity: Math.round(similarity[i]! * 100) / 100 }))
     .filter(x => x.similarity >= minSimilarity)
     .sort((a, b) => b.similarity - a.similarity)
     .slice(0, 3);

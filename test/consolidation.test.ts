@@ -80,6 +80,18 @@ test('undo restores the originals exactly, including search', async () => {
   expect((await undoProposal(db, p.id)).ok).toBe(false);
 });
 
+test('a merge keeps the original words of both, and undo gives each its own back', async () => {
+  await db.batch([['a', 'Ann: coffee is on A'], ['b', 'Bob: no, it is on B']].map(([id, words]) => db.prepare(`UPDATE memories SET exchange = ? WHERE id = ?`).bind(words, id)));
+  const p = await propose();
+  const r = await applyProposal(db, p.id);
+  if (!r.ok) throw new Error(r.error);
+  const { exchange } = (await getMemory(db, me, r.merged_id!))!;
+  expect(exchange).toContain('coffee is on A');
+  expect(exchange).toContain('it is on B');
+  await undoProposal(db, p.id);
+  expect([(await getMemory(db, me, 'a'))!.exchange, (await getMemory(db, me, 'b'))!.exchange]).toEqual(['Ann: coffee is on A', 'Bob: no, it is on B']);
+});
+
 test('undo refuses if the merged memory was edited', async () => {
   const p = await propose();
   const r = await applyProposal(db, p.id);

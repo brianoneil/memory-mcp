@@ -15,6 +15,8 @@ export interface Memory {
   agent_id: string;
   content: string;
   summary: string;
+  /** The words it came from, or empty. */
+  exchange: string;
   tags: string[];
   importance: number;
   memory_class: MemoryClass;

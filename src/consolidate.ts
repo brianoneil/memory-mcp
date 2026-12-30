@@ -1,5 +1,5 @@
 import { ulid } from 'ulid';
-import { EMBED_MODEL, Vector, decodeVector, embedMissing, memoryText, similarity } from './embed.js';
+import { Vector, embedMemories, memoryText, similarity } from './embed.js';
 import { ProposalDraft, markStaleProposals, saveProposals } from './proposals.js';
 import { Memory, MemoryRow, rowToMemory } from './types.js';
 
@@ -154,14 +154,13 @@ export async function runConsolidation(
 
   try {
     if (!dryRun) await markStaleProposals(db);
-    await embedMissing(db, ai);
 
     // Only current long_term memories (working_state is replaced, not merged) that are
     // not already waiting for review in another proposal
     const agentFilter = agentId ? ` AND m.agent_id = ?` : '';
     const rows = await db
       .prepare(
-        `SELECT m.*, e.vector FROM memories m JOIN memory_embeddings e ON e.memory_id = m.id AND e.model = ?
+        `SELECT m.* FROM memories m
          WHERE m.memory_class = 'long_term' AND m.superseded_by IS NULL${agentFilter}
            AND m.id NOT IN (
              SELECT json_extract(s.value, '$.id')
@@ -169,16 +168,19 @@ export async function runConsolidation(
              WHERE p.status = 'pending')
          ORDER BY m.created_at, m.id`
       )
-      .bind(EMBED_MODEL, ...(agentId ? [agentId] : []))
-      .all<MemoryRow & { vector: string }>();
+      .bind(...(agentId ? [agentId] : []))
+      .all<MemoryRow>();
     result.memories_reviewed = rows.results.length;
 
+    // Stored vectors include the exchange, so compare vectors of the facts alone
+    const facts = rows.results.map(rowToMemory);
+    const vectors = await embedMemories(ai, facts.map(memoryText));
     // Never compare across agents or levels: merging could expose a private memory
     const byLevel = new Map<string, WithVector[]>();
-    for (const { vector, ...row } of rows.results) {
+    for (const [i, row] of facts.entries()) {
       const key = JSON.stringify([row.agent_id, row.scope, row.scope_id]);
       const list = byLevel.get(key) ?? [];
-      list.push({ ...rowToMemory(row), vector: decodeVector(vector) });
+      list.push({ ...row, vector: vectors[i]! });
       byLevel.set(key, list);
     }
     const rejected = await rejectedPairs(db);

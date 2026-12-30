@@ -1,9 +1,10 @@
 // Each worker instance keeps the memories a viewer can see in RAM, so searching needs one small database
 // trip. Every read still asks D1 what changed since the copy's revision, so results are never stale.
+import { Packed } from './encoder.js';
 import { MemoryClass, MemoryRow, Scope, Source, Viewer } from './types.js';
 
 const MAX_ROWS = 10_000;        // per viewer, most recently updated; older ones are still found by keyword
-const MAX_CACHED_ROWS = 30_000; // across viewers, about 40 MB
+const MAX_CACHED_ROWS = 10_000; // across viewers, about 25 MB; the encoder needs about 55 of the 128 MB
 
 export interface CachedMemory {
   id: string;
@@ -18,14 +19,15 @@ export interface CachedMemory {
   created_at: number;
   updated_at: number;
   superseded_by: string | null;
-  vector: Int8Array | null;
-  scale: number; // multiplies a dot product with `vector` to give cosine similarity
+  vector: Packed | null; // EmbeddingGemma
+  own: Packed | null;    // the in-worker encoder, whole text
+  fact: Packed | null;   // the in-worker encoder, fact alone
 }
 
 export type Clause = { sql: string; args: (string | number)[] };
 interface Snapshot { rev: number; rows: Map<string, CachedMemory> }
 type DbRow = Pick<MemoryRow, 'id' | 'agent_id' | 'summary' | 'tags' | 'importance' | 'memory_class' | 'scope' | 'scope_id'
-  | 'source' | 'created_at' | 'updated_at' | 'superseded_by'> & { vector: string | null };
+  | 'source' | 'created_at' | 'updated_at' | 'superseded_by'> & { vector: string | null; own: string | null; fact: string | null };
 
 export const COLUMNS = `m.id, m.agent_id, m.summary, m.tags, m.importance, m.memory_class, m.scope, m.scope_id,
   m.source, m.created_at, m.updated_at, m.superseded_by`;
@@ -45,29 +47,21 @@ export function visibleTo(v: Viewer, crossAgent = false): Clause {
   return { sql: `(${parts.join(' OR ')})`, args };
 }
 
-export function toCached(r: DbRow): CachedMemory {
-  const { vector: encoded, tags, ...rest } = r;
-  let vector: Int8Array | null = null;
-  let scale = 0;
-  if (encoded) {
-    const bin = atob(encoded);
-    vector = new Int8Array(bin.length);
-    let sum = 0;
-    for (let i = 0; i < bin.length; i++) {
-      const x = (bin.charCodeAt(i) << 24) >> 24;
-      vector[i] = x;
-      sum += x * x;
-    }
-    scale = 1 / (Math.sqrt(sum) || 1);
+function unpack(encoded: string | null): Packed | null {
+  if (!encoded) return null;
+  const bin = atob(encoded);
+  const v = new Int8Array(bin.length);
+  let sum = 0;
+  for (let i = 0; i < bin.length; i++) {
+    const x = (bin.charCodeAt(i) << 24) >> 24;
+    v[i] = x;
+    sum += x * x;
   }
-  return { ...rest, tags: JSON.parse(tags) as string[], vector, scale };
+  return sum ? { v, scale: 1 / Math.sqrt(sum) } : null;
 }
 
-export function cosine(query: Float32Array, m: CachedMemory): number {
-  const v = m.vector!;
-  let dot = 0;
-  for (let i = 0; i < v.length; i++) dot += query[i]! * v[i]!;
-  return dot * m.scale;
+export function toCached({ vector, own, fact, tags, ...rest }: DbRow): CachedMemory {
+  return { ...rest, tags: JSON.parse(tags) as string[], vector: unpack(vector), own: unpack(own), fact: unpack(fact) };
 }
 
 /**
@@ -87,7 +81,7 @@ export async function visibleMemories(
     const [rev, rows, ...rest] = await db.batch<any>([
       db.prepare(`SELECT COALESCE(MAX(rev), 0) AS rev FROM memory_changes`),
       db.prepare(
-        `SELECT ${COLUMNS}, e.vector FROM memories m LEFT JOIN memory_embeddings e ON e.memory_id = m.id
+        `SELECT ${COLUMNS}, e.vector, e.own, e.fact FROM memories m LEFT JOIN memory_embeddings e ON e.memory_id = m.id
          WHERE ${visible.sql} ORDER BY m.updated_at DESC LIMIT ${MAX_ROWS}`
       ).bind(...visible.args),
       ...extra,
@@ -104,7 +98,7 @@ export async function visibleMemories(
   const [changes, ...rest] = await db.batch<any>([
     // A change with no joined memory was deleted, or is not (or no longer) visible to this viewer
     db.prepare(
-      `SELECT c.rev, c.memory_id, ${COLUMNS}, e.vector FROM memory_changes c
+      `SELECT c.rev, c.memory_id, ${COLUMNS}, e.vector, e.own, e.fact FROM memory_changes c
        LEFT JOIN memories m ON m.id = c.memory_id AND ${visible.sql}
        LEFT JOIN memory_embeddings e ON e.memory_id = m.id
        WHERE c.rev > ? ORDER BY c.rev`

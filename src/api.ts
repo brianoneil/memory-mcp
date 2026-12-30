@@ -86,6 +86,7 @@ async function route(request: Request, env: Env, pathname: string): Promise<Resp
       const updated = await updateMemory(db, admin, memoryId, {
         content: body.content === undefined ? undefined : String(body.content),
         summary: body.summary === undefined ? undefined : String(body.summary),
+        exchange: body.exchange === undefined ? undefined : String(body.exchange),
         tags: Array.isArray(body.tags) ? body.tags.map(String) : undefined,
         importance,
       });
@@ -129,7 +130,7 @@ async function route(request: Request, env: Env, pathname: string): Promise<Resp
     return json(result);
   }
 
-  if (route === 'POST /api/embed-missing') return json({ embedded: await embedMissing(db, ai) });
+  if (route === 'POST /api/embed-missing') return json({ embedded: await embedMissing(db, ai, 100) });
 
   if (route === 'GET /api/keys') return json(await listKeys(db));
   if (route === 'POST /api/keys') {

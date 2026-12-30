@@ -27,7 +27,7 @@ export function fakeAi(
 ): Ai {
   return {
     run: async (_model: string, input: any) => {
-      if (input.text) return { data: input.text.map((t: string) => [...(encode(t.replace(/^title: none \| text: /, '')) ?? new Float32Array(768))]) };
+      if (input.text) return { data: input.text.map((t: string) => [...(encode(t.replace(/^title: none \| text: /, ''), 'query')?.gemma ?? new Float32Array(768))]) };
       if (input.questions) {
         const choice = relation(input.state.older, input.state.newer);
         return { answers: { relation: { choice, probabilities: { [choice]: 0.9 } } } };

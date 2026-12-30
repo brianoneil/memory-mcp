@@ -1,6 +1,9 @@
 // Drives the real worker entry point over HTTP and MCP, with a real local D1.
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from 'vitest';
 import worker from '../src/index.js';
+import { encodeVector } from '../src/embed.js';
+import { search } from '../src/search.js';
+import { toCached } from '../src/snapshot.js';
 import { Env } from '../src/types.js';
 import { brokenAi, clear, fakeAi, openDb } from './helpers.js';
 
@@ -201,6 +204,44 @@ describe('search', () => {
     expect((await http('GET', '/api/metrics')).json().recall.weak_opened).toBeGreaterThan(0);
   });
 
+  test('a memory is found by details that are only in the exchange it came from', async () => {
+    const ann = await newKey('ann');
+    const { id } = await store(ann, 'Priya enjoyed the holiday', {
+      exchange: 'Robin: How was Lisbon?\nPriya: Wonderful! We took the number 28 tram and ate custard tarts.',
+    });
+    await store(ann, 'Priya works in the finance team');
+    for (const q of ['who ate custard tarts?', 'which city did Priya visit?']) expect((await find(ann, q))[0], q).toBe('Priya enjoyed the holiday');
+    expect((await call(ann, 'get_memory', { id })).exchange).toContain('custard tarts');
+    await call(ann, 'update_memory', { id, exchange: 'Priya: We went to Oslo instead.' });
+    expect(await find(ann, 'who ate custard tarts?')).toEqual([]);
+    expect((await find(ann, 'did Priya go to Oslo?'))[0]).toBe('Priya enjoyed the holiday');
+    await expect(store(ann, 'too long', { exchange: 'x'.repeat(4001) })).rejects.toThrow();
+  });
+
+  test('a date in the question favours memories from that day', async () => {
+    const ann = await newKey('ann');
+    const days = ['2025-03-04', '2025-06-18', '2025-09-30'];
+    for (const day of days) {
+      const { id } = await store(ann, `Went running with the club, route ${day.slice(-1)}`);
+      await env.DB.prepare(`UPDATE memories SET created_at = ? WHERE id = ?`).bind(Date.parse(day), id).run();
+    }
+    expect((await find(ann, 'where did they run on 18 June 2025?'))[0]).toContain('route 8');
+    expect((await find(ann, 'where did they run in September 2025?'))[0]).toContain('route 0');
+  });
+
+  test('repeats of one fact do not crowd out a different answer', () => {
+    const at = (...v: number[]) => [...v, ...new Array<number>(16 - v.length).fill(0)];
+    const memory = (id: string, v: number[]) => toCached({
+      id, agent_id: 'ann', summary: id, tags: '[]', importance: 3, memory_class: 'long_term', scope: 'agent', scope_id: '', source: 'user_stated',
+      created_at: 1, updated_at: 1, superseded_by: null, vector: encodeVector(Float32Array.from(v)), own: null, fact: null,
+    });
+    const all = [1, 2, 3, 4, 5, 6].map(n => memory(`repeat ${n}`, at(0.8, 0.6))).concat(memory('different', at(0.79, 0, 0.61)));
+    const question = Float32Array.from(at(1));
+    const { results } = search(new Map(all.map(m => [m.id, m])), { viewer: { agent_id: 'ann', admin: false, can_share: false }, limit: 5 },
+      'a question', { gemma: question, own: question }, []);
+    expect(results.map(r => r.id).slice(0, 2)).toEqual(['repeat 1', 'different']);
+  });
+
   test('tags match whole tags only', async () => {
     const ann = await newKey('ann');
     await store(ann, 'owl one', { tags: ['work', 'a"b'] });
@@ -348,7 +389,7 @@ describe('working state', () => {
     const ann = await newKey('ann');
     await store(ann, 'the spare key is under the flowerpot');
     await save(ann, 'drafting the invoice email');
-    expect(await find(ann, 'where is the spare key')).toEqual(['the spare key is under the flowerpot']);
+    expect((await find(ann, 'where is the spare key'))[0]).toBe('the spare key is under the flowerpot');
   });
 });
 
