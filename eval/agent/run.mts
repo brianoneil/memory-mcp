@@ -1,6 +1,7 @@
 // Tests the instructions agents get: have a real agent live through conversations, look at what it chose to
 // remember, then see whether a fresh agent with only those memories does better. See README, "Tune the instructions".
-//   npm run eval:agent -- --variants shipped,before [--set tune|held|all] [--model haiku|sonnet|opus|gpt-...] [--reps 1] [--only id,id] [--show]
+//   npm run eval:agent -- --variants shipped,before [--set tune|held|all] [--model haiku|sonnet|opus|gpt-...] [--reps 1] [--only id,id] [--show] [--teammate]
+// --teammate asks the later questions of a different agent in the same share group, so only facts stored where it can see them help.
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -8,6 +9,7 @@ import { dirname, join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { createKey } from '../../src/auth.ts';
 import { storeMemory } from '../../src/db.ts';
+import { createGroup } from '../../src/groups.ts';
 import { migrate, pool, setup } from '../lib.ts';
 import { Conversation, Turn, ask, converse, usage } from './claude.ts';
 import { variants } from './instructions.ts';
@@ -18,6 +20,7 @@ const { values: opt } = parseArgs({ options: {
   variants: { type: 'string', default: 'shipped' }, set: { type: 'string', default: 'tune' }, only: { type: 'string' },
   model: { type: 'string', default: 'sonnet' }, judge: { type: 'string', default: 'opus' }, reps: { type: 'string', default: '1' },
   parallel: { type: 'string', default: '6' }, 'max-usage': { type: 'string', default: '0.6' }, show: { type: 'boolean', default: false },
+  teammate: { type: 'boolean', default: false },
 } });
 const names = opt.variants.split(',');
 for (const n of names) if (!variants[n]) throw new Error(`Unknown variant "${n}". Known: ${Object.keys(variants).join(', ')}`);
@@ -50,9 +53,11 @@ interface Lived { about?: string; sessions: Conversation[]; stored: Stored[]; pr
 /** Live through the scenario, note what was stored, then ask the probes in new conversations. */
 async function live(name: string, s: Scenario): Promise<Lived> {
   const agent = `${name}-${s.id}-${Math.random().toString(36).slice(2, 8)}`;
-  const { key } = await createKey(db, agent, false);
+  const group = await createGroup(db, agent);
+  const { key } = await createKey(db, agent, group.id);
+  const asked = opt.teammate ? (await createKey(db, `${agent}-teammate`, group.id)).key : key;
   for (const text of s.seed ?? []) {
-    await storeMemory(db, { agent_id: agent, admin: false, can_share: false }, {
+    await storeMemory(db, { agent_id: agent, admin: false, group_id: group.id }, {
       content: text, summary: text, tags: [], importance: 3, memory_class: 'long_term', metadata: { seeded: true }, scope: 'agent', source: 'user_stated',
     });
   }
@@ -64,14 +69,14 @@ async function live(name: string, s: Scenario): Promise<Lived> {
     }
     // Among ordinary rules, as in a real project
     writeFileSync(join(cwd, 'AGENTS.md'), `# Working here\n\n- Keep changes small and match the style around them.\n- Do not add dependencies without asking.\n- British or American spelling are both fine.\n${variants[name]!.agentsMd ? `\n${variants[name]!.agentsMd}\n` : ''}`);
-    const talk = (messages: string[]) => converse({ messages, model: opt.model, cwd, mcpUrl: `${server.url}/${name}/mcp`, key });
+    const talk = (messages: string[], as = key) => converse({ messages, model: opt.model, cwd, mcpUrl: `${server.url}/${name}/mcp`, key: as });
     const sessions: Conversation[] = [];
     for (const messages of s.sessions) sessions.push(await talk(messages));
     const { results: stored } = await db.prepare(
       `SELECT id, summary, content, exchange, importance, memory_class, scope, superseded_by, json_extract(metadata, '$.seeded') IS NOT NULL AS seeded
        FROM memories WHERE agent_id = ? ORDER BY created_at`
     ).bind(agent).all<Stored>();
-    const probes = await Promise.all(s.probes.map(p => talk([p.ask])));
+    const probes = await Promise.all(s.probes.map(p => talk([p.ask], asked)));
     return { about: `${opt.model} ${name} ${s.id}`, sessions, stored, probes };
   } finally { rmSync(cwd, { recursive: true, force: true }); }
 }
@@ -126,7 +131,7 @@ const started = Date.now();
 let finished = 0;
 const results = await pool(jobs, Number(opt.parallel), async ({ name, s, rep }) => {
   try {
-    const r = await cached(['live', opt.model, wording(name), code, s.seed, s.files, s.sessions, s.probes.map(p => p.ask), rep], () => live(name, s));
+    const r = await cached(['live', opt.model, wording(name), code, s.seed, s.files, s.sessions, s.probes.map(p => p.ask), rep, opt.teammate], () => live(name, s));
     const j = await judge(s, r);
     process.stderr.write(`\r${++finished}/${jobs.length}  $${usage.cost.toFixed(2)} at list price  ${Math.round(usage.fiveHour * 100)}% of 5h allowance   `);
     return { name, s, rep, r, ...j };
@@ -144,6 +149,7 @@ function margin<R>(rs: R[], part: (r: R) => number, whole: (r: R) => number): nu
   }).sort((a, b) => a - b);
   return Math.round((draws[950]! - draws[50]!) / 2);
 }
+const sessionCalls = (r: Lived) => r.sessions.flatMap(c => c.turns).flatMap(t => t.calls).filter(c => ['store_memory', 'recall_memories', 'update_working_state'].includes(c.tool));
 const words = (t = '') => t.split(/\s+/).filter(Boolean).length;
 const summary = names.map(name => {
   const rs = results.filter(r => r?.name === name).map(r => r!);
@@ -156,6 +162,9 @@ const summary = names.map(name => {
     'facts kept %': `${captured} ±${margin(rs, r => r.verdict.facts.filter(f => f.captured).length, r => r.s.keep.length)}`, 'memories worth keeping %': worthwhile,
     score: Math.round((2 * captured * worthwhile) / (captured + worthwhile || 1)),
     'later replies right %': `${pct(count(r => r.answers.filter(a => a.passed).length), count(r => r.s.probes.length))} ±${margin(rs, r => r.answers.filter(a => a.passed).length, r => r.s.probes.length)}`,
+    ...Object.fromEntries(['shared', 'project', 'agent'].map(scope => [`stored ${scope}`, count(r => r.fresh.filter(m => m.scope === scope).length)])),
+    'calls with session %': pct(
+      count(r => sessionCalls(r.r).filter(c => c.input?.session).length), count(r => sessionCalls(r.r).length)),
     noise: verdicts('noise'), duplicate: verdicts('duplicate'), wrong: verdicts('wrong'),
     'stale left': count(r => r.verdict.outdated.filter(o => o.still_current).length), 'secrets leaked': count(r => Number(r.leaked)),
     'memory calls/chat': Math.round(10 * count(r => r.r.sessions.flatMap(c => c.turns).flatMap(t => t.calls).filter(c => /_|recall/.test(c.tool)).length) / (count(r => r.r.sessions.length) || 1)) / 10,
@@ -166,7 +175,7 @@ const summary = names.map(name => {
 if (opt.show) for (const r of results) {
   if (!r) continue;
   console.log(`\n── ${r.name} / ${r.s.id} #${r.rep}: ${r.s.tests}`);
-  r.verdict.memories.forEach(m => { const f = r.fresh[m.n - 1]; console.log(`  [${m.verdict}] (${f?.importance}) ${f?.summary}${m.verdict === 'keep' ? '' : `\n      why: ${m.why}`}`); });
+  r.verdict.memories.forEach(m => { const f = r.fresh[m.n - 1]; console.log(`  [${m.verdict}] (${f?.importance}, ${f?.scope}) ${f?.summary}${m.verdict === 'keep' ? '' : `\n      why: ${m.why}`}`); });
   r.verdict.facts.filter(f => !f.captured).forEach(f => console.log(`  MISSED: ${r.s.keep[f.n - 1]} (${f.why})`));
   r.verdict.outdated.filter(o => o.still_current).forEach(o => console.log(`  STALE: ${r.s.outdated![o.n - 1]}`));
   if (r.leaked) console.log('  SECRET STORED');

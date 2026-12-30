@@ -10,6 +10,7 @@ export interface ProposalDraft {
   agent_id: string;
   scope: Scope;
   scope_id: string;
+  group_id: string;
   sources: { id: string; updated_at: number }[];
   content: string;
   summary: string;
@@ -38,7 +39,7 @@ type ProposalRow = Omit<Proposal, 'sources' | 'tags' | 'metadata'> & {
 
 const MEMORY_COLUMNS =
   'id, agent_id, content, summary, exchange, tags, importance, memory_class, metadata, created_at, updated_at, ' +
-  'scope, scope_id, source, valid_from, superseded_by, superseded_at';
+  'scope, scope_id, group_id, source, valid_from, superseded_by, superseded_at';
 
 // True when every source still exists, is current, and is unedited since the AI read it.
 const SOURCES_UNCHANGED = `
@@ -73,12 +74,12 @@ export async function saveProposals(db: D1Database, runId: string, drafts: Propo
       db.prepare(
         `INSERT INTO consolidation_proposals
            (id, run_id, agent_id, sources, content, summary, tags, importance, metadata, memory_created_at, created_at,
-            kind, reason, scope, scope_id)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+            kind, reason, scope, scope_id, group_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       ).bind(
         ulid(), runId, d.agent_id, JSON.stringify(d.sources), d.content, d.summary,
         JSON.stringify(d.tags), d.importance, JSON.stringify(d.metadata), d.memory_created_at, now,
-        d.kind, d.reason, d.scope, d.scope_id
+        d.kind, d.reason, d.scope, d.scope_id, d.group_id
       )
     )
   );
@@ -175,7 +176,7 @@ export async function applyProposal(db: D1Database, id: string): Promise<Resolve
               COALESCE((SELECT substr(group_concat(exchange, char(10)), 1, 20000) FROM memories_archive
                         WHERE proposal_id = consolidation_proposals.id AND exchange <> ''), ''),
               tags, importance, 'long_term', metadata, memory_created_at, resolved_at,
-              scope, scope_id, 'consolidated', NULL, NULL, NULL
+              scope, scope_id, group_id, 'consolidated', NULL, NULL, NULL
        FROM consolidation_proposals WHERE id = ? AND merged_id = ?`
     ).bind(id, mergedId),
   ]);

@@ -17,7 +17,7 @@ const noExchange = process.argv.includes('--no-exchange'); // how much does stor
 const { db, baselineDb, ai, dispose } = await setup();
 await Promise.all([migrate(db), migrate(baselineDb, '0003')]);
 
-const viewer = (agent_id: string): Viewer => ({ agent_id, admin: false, can_share: false });
+const viewer = (agent_id: string): Viewer => ({ agent_id, admin: false, group_id: '' });
 type Search = (agent: string, q: string, limit: number) => Promise<string[]>;
 const before: Search = async (agent_id, query, limit) =>
   (await original.recallMemories(baselineDb, { agent_id, query, limit })).map(r => r.id);

@@ -34,7 +34,7 @@ async function call(key: string, name: string, args: object = {}): Promise<any> 
   return JSON.parse(reply.result.content[0].text);
 }
 const store = (key: string, content: string, extra: object = {}) =>
-  call(key, 'store_memory', { content, summary: content, source: 'user_stated', ...extra });
+  call(key, 'store_memory', { content, summary: content, about: 'agent', source: 'user_stated', ...extra });
 const ask = async (key: string, query: string, extra: object = {}): Promise<string[]> =>
   (await call(key, 'recall_memories', { query, limit: 5, ...extra })).results.map((m: any) => m.summary);
 
@@ -47,9 +47,13 @@ async function vectorsReady() {
   }
 }
 
-const annKey = (await rest('POST', '/api/keys', { agent_id: ANN, can_share: true })).data;
-const bobKey = (await rest('POST', '/api/keys', { agent_id: BOB })).data;
-const [ann, bob] = [annKey.key, bobKey.key];
+const EVE = `e2e-eve-${run}`;
+const group = (await rest('POST', '/api/groups', { name: `e2e-${run}` })).data;
+const annKey = (await rest('POST', '/api/keys', { agent_id: ANN, group_id: group.id })).data;
+const bobKey = (await rest('POST', '/api/keys', { agent_id: BOB, group_id: group.id })).data;
+const eveKey = (await rest('POST', '/api/keys', { agent_id: EVE })).data;
+const [ann, bob, eve] = [annKey.key, bobKey.key, eveKey.key];
+const open = async (key: string, workspace?: string): Promise<string> => (await call(key, 'start_session', { workspace })).session;
 try {
   // Importance: trivia must be findable among critical memories
   await store(ann, 'Robin prefers dark mode in every app.', { importance: 1, tags: ['ui'] });
@@ -74,16 +78,16 @@ try {
   check('unknown topic returns nothing', unknown.length === 0, unknown);
 
   // Visibility
-  await store(ann, 'The office is closed on Fridays in August.', { scope: 'shared', importance: 4 });
-  await store(ann, 'This project targets Node 22.', { scope: 'project', project, importance: 4 });
-  await store(ann, 'Right now we are only discussing the invoice bug.', { scope: 'session', session_id: 's1' });
-  check('shared: other agents see it', (await ask(bob, 'when is the office closed')).length === 1);
-  check('project: hidden without the project', (await ask(bob, 'which node version')).length === 0);
-  check('project: visible inside it', (await ask(bob, 'which node version', { project })).length === 1);
-  check('session: visible inside it', (await ask(ann, 'invoice bug', { session_id: 's1' })).some(t => t.includes('invoice')));
-  check('session: hidden from other sessions', !(await ask(ann, 'invoice bug', { session_id: 's2' })).some(t => t.includes('invoice')));
-  check('private: hidden from other agents', (await ask(bob, 'peanut allergy')).length === 0);
-  check('unprivileged key cannot share', 'error' in (await store(bob, 'x', { scope: 'shared' })));
+  const [annHere, bobHere] = [await open(ann, `git@github.com:e2e/${project}.git`), await open(bob, `/code/${project}/.claude/worktrees/x`)];
+  await store(ann, 'The office is closed on Fridays in August.', { about: 'user', importance: 4 });
+  await store(ann, 'This project targets Node 22.', { about: 'project', session: annHere, importance: 4 });
+  check('user fact: the group sees it', (await ask(bob, 'when is the office closed')).length === 1);
+  check('user fact: hidden outside the group', (await ask(eve, 'when is the office closed')).length === 0);
+  check('project fact: hidden without the project', (await ask(bob, 'which node version')).length === 0);
+  check('project fact: visible inside it, from a worktree too', (await ask(bob, 'which node version', { session: bobHere })).length === 1);
+  check('project fact: a borrowed session does not let outsiders in', (await ask(eve, 'which node version', { session: annHere })).length === 0);
+  check('private: hidden from the group', (await ask(bob, 'peanut allergy')).length === 0);
+  check('no group: stored, but private', (await store(eve, 'Eve likes chess.', { about: 'user' })).seen_by === 'only you');
 
   // Facts that change
   const boston = await store(ann, 'Robin lives in Boston.', { importance: 4 });
@@ -95,10 +99,27 @@ try {
   check('exact duplicate is refused', (await store(ann, 'Robin moved to Denver.')).duplicate === true);
 
   // Working state and session start
-  await call(ann, 'update_working_state', { session_id: 's1', content: 'Halfway through fixing the invoice bug', summary: 'Fixing invoice bug' });
-  await call(ann, 'update_working_state', { session_id: 's2', content: 'Drafting release notes', summary: 'Release notes' });
-  const s = await call(ann, 'start_session', { session_id: 's3', project, task: 'Ship a release to production' });
+  await call(ann, 'update_working_state', { session: annHere, content: 'Halfway through fixing the invoice bug', summary: 'Fixing invoice bug' });
+  await call(ann, 'update_working_state', { session: await open(ann, `/code/${project}`), content: 'Drafting release notes', summary: 'Release notes' });
+  const s = await call(ann, 'start_session', { workspace: `/code/${project}`, task: 'Ship a release to production' });
   check('session start: both working states', s.working_state.length === 2, s.working_state);
+  const peer = await call(bob, 'start_session', { workspace: `/code/${project}` });
+  check('session start: others see what is being worked on', peer.also_working?.length === 2, peer.also_working);
+  const notes = await call(bob, 'get_memory', { id: peer.also_working?.find((w: any) => w.summary === 'Fixing invoice bug')?.id, session: peer.session });
+  check('another agent can open the full notes', notes.content === 'Halfway through fixing the invoice bug', notes);
+
+  // Conversations that are already running
+  await store(ann, 'The API is frozen until the audit is over.', { about: 'project', session: annHere, importance: 5 });
+  const told = await call(bob, 'recall_memories', { query: 'custard tart recipe', session: peer.session });
+  check('a running conversation hears of a new fact', told.new_since_you_started?.length === 1 && told.new_since_you_started[0].summary.includes('frozen'), told);
+  await new Promise(done => setTimeout(done, 1000)); // noted after the reply
+  check('and only once', !(await call(bob, 'recall_memories', { query: 'custard tart recipe', session: peer.session })).new_since_you_started);
+
+  // Passwords and keys
+  const key = 'pk_test_FAKE_9fQ2xLm7Tz41';
+  check('a key is refused', (await store(ann, `The Paylane key is ${key}`)).error?.includes('Store where it is kept') ?? false);
+  const quoted = await store(ann, 'The Paylane key is in 1Password.', { exchange: `Robin: it is ${key}, from 1Password` });
+  check('a quoted key is removed', !JSON.stringify(await call(ann, 'get_memory', { id: quoted.id })).includes(key) && quoted.stored === true, quoted);
   check('session start: task-relevant memory', s.relevant.some((m: any) => m.summary.includes('approval')), s.relevant);
   check('session start: only important essentials', s.essentials.every((m: any) => m.importance >= 4) && s.essentials.length >= 3, s.essentials);
 
@@ -135,10 +156,12 @@ try {
   check('metrics: writes counted', m.writes.stored >= 12 && m.writes.duplicates_blocked >= 1 && m.writes.similar_flagged >= 1, m.writes);
 } finally {
   if (keep !== '--keep') {
-    for (const agent of [ANN, BOB]) {
+    for (const agent of [ANN, BOB, EVE]) {
       for (const x of (await rest('GET', `/api/memories?agent_id=${agent}&limit=200`)).data) await rest('DELETE', `/api/memory/${x.id}`);
     }
-    for (const k of [annKey, bobKey]) await rest('DELETE', `/api/keys/${k.id}`);
+    for (const k of [annKey, bobKey, eveKey]) await rest('DELETE', `/api/keys/${k.id}`);
+    for (const agent_id of [ANN, BOB]) await rest('PUT', '/api/group-members', { agent_id, group_id: null });
+    check('group removed', (await rest('DELETE', `/api/groups/${group.id}`)).status === 200);
     check('cleaned up', (await rest('GET', `/api/memories?agent_id=${ANN}`)).data.length === 0);
     check('revoked key stops working', (await rest('POST', '/mcp', {}, ann)).status === 401);
   }

@@ -1,6 +1,7 @@
+import { News, newsFor, readSession } from './news.js';
 import { AskedDate, askedDate, dateMatch } from './dates.js';
 import { Encoded, Packed, cosines, encode, pause } from './encoder.js';
-import { CachedMemory, COLUMNS, Clause, toCached, visibleMemories, visibleTo } from './snapshot.js';
+import { CachedMemory, COLUMNS, Clause, isOtherSession, toCached, visibleMemories, visibleTo } from './snapshot.js';
 import { MemoryClass, Scope, Source, Viewer } from './types.js';
 
 const MS_PER_DAY = 86_400_000;
@@ -53,6 +54,7 @@ export interface RecallResult {
   results: RecalledMemory[];
   /** Only when there are no confident results: the closest few, which may well be irrelevant. */
   weak_matches?: RecalledMemory[];
+  news?: News;
 }
 
 const STOPWORDS = new Set(
@@ -70,13 +72,17 @@ export function toFtsQuery(q: string): string {
 
 export async function recall(db: D1Database, p: RecallParams): Promise<RecallResult> {
   const query = p.query?.trim();
-  if (!query) return { results: browse((await visibleMemories(db, p.viewer, p.cross_agent)).memories, p) };
-  const reading = visibleMemories(db, p.viewer, p.cross_agent, [keywordSearch(db, p, query)]);
+  const reading = visibleMemories(db, p.viewer, p.cross_agent, [readSession(db, p.viewer), ...(query ? [keywordSearch(db, p, query)] : [])]);
   reading.catch(() => {}); // reported when awaited below
-  await pause(); // so the encoding below happens while the database works
-  const encoded = encode(query, 'query');
+  if (query) await pause(); // so the encoding below happens while the database works
+  const encoded = query ? encode(query, 'query') : null;
   const { memories, extra } = await reading;
-  return search(memories, p, query, encoded, await withOlder(db, memories, extra[0]!.results));
+  const found: RecallResult = query
+    ? search(memories, p, query, encoded, await withOlder(db, memories, extra[1]!.results)) : { results: browse(memories, p) };
+  // With cross_agent, `memories` is everyone's
+  const news = p.cross_agent ? undefined
+    : newsFor(memories, extra[0]!.results[0], found.results.map(m => m.id)); // not weak matches, which agents are told to ignore
+  return { ...found, ...(news ? { news } : {}) };
 }
 
 /** Most important first, for listing without a question. */
@@ -189,6 +195,7 @@ export function keywordSearch(db: D1Database, p: RecallParams, query: string): D
 // The same filters twice: in SQL for keyword hits, and here for memories already in RAM
 function matches(m: CachedMemory, p: RecallParams): boolean {
   return (p.include_history || !m.superseded_by) &&
+    (p.cross_agent || !isOtherSession(m, p.viewer)) &&
     m.importance >= (p.min_importance ?? 1) &&
     (!p.memory_class || m.memory_class === p.memory_class) &&
     (p.tags ?? []).every(t => m.tags.includes(t));
@@ -227,12 +234,11 @@ function present(r: CachedMemory, score?: number): RecalledMemory {
   };
 }
 
-/** Existing current memories at the same level that say something close to this. Compares facts, not where they came from. */
+/** Current long-term memories that say something close to this and that it could replace. Compares facts, not where they came from. */
 export function findSimilar(
-  memories: Map<string, CachedMemory>, fact: Float32Array, at: { agent_id: string; scope: Scope; scope_id: string }, minSimilarity: number
+  memories: Map<string, CachedMemory>, fact: Float32Array, replaceable: (m: CachedMemory) => boolean, minSimilarity: number
 ): { id: string; summary: string; similarity: number }[] {
-  const candidates = [...memories.values()].filter(m => m.fact && !m.superseded_by && m.memory_class === 'long_term' &&
-    m.agent_id === at.agent_id && m.scope === at.scope && m.scope_id === at.scope_id);
+  const candidates = [...memories.values()].filter(m => m.fact && !m.superseded_by && m.memory_class === 'long_term' && replaceable(m));
   const similarity = cosines(fact, candidates.map(m => m.fact));
   return candidates
     .map((m, i) => ({ id: m.id, summary: m.summary, similarity: Math.round(similarity[i]! * 100) / 100 }))

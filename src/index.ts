@@ -9,23 +9,26 @@ import { getDashboardHTML } from './dashboard.js';
 import { deleteMemory, getMemory, listAgents, replaceWorkingState, startSession, storeMemory, supersedeMemory, updateMemory } from './db.js';
 import { embedMissing } from './embed.js';
 import { loadEncoder } from './encoder.js';
+import { News, noteTold, pruneSessions } from './news.js';
+import { redact } from './secrets.js';
+import { newSessionId, openProject, projectSpace, sessionHandle } from './groups.js';
 import encoderFile from './encoder.bin';
 import transformer from './transformer.wasm';
 import { pruneEvents, record } from './metrics.js';
 import { handleOAuth, handleWellKnown, pruneOAuth } from './oauth.js';
 import { recall } from './search.js';
-import { Env, SCOPES, SOURCES, UserError, Viewer } from './types.js';
+import { ABOUT, About, Env, SOURCES, Scope, UserError, Viewer } from './types.js';
 
 export { LiveHub } from './hub.js';
 
 loadEncoder(encoderFile, transformer);
 
-// Safe to start before the key is verified, because they change nothing
-const READ_ONLY = new Set(['start_session', 'recall_memories', 'get_memory', 'list_agents', 'get_current_time']);
+// Safe to start before the key is verified, because they change nothing. Not start_session: it may create a project
+const READ_ONLY = new Set(['recall_memories', 'get_memory', 'list_agents', 'get_current_time']);
 
 // Every line earned its place in `npm run eval:agent`. Run it before and after any change: small edits have large effects.
 const INSTRUCTIONS = `Your memory between conversations.
-- Before your first reply, however simple the question, call start_session. It returns how this user wants to be answered and where you left off. Use recall_memories for anything else from the past.
+- Before your first reply, however simple the question, call start_session. It returns how this user wants to be answered and where you left off. Pass the "session" it returns to every later call. Use recall_memories for anything else from the past.
 - When you learn something that would change a reply in a different conversation, call store_memory right away. It is often said in passing: who people are, lasting preferences and corrections, decisions and why, what was ruled out, deadlines, surprising causes.
 - Do not store the task, what you did, what files say, open ideas, or anything only true today.
 - Never store secrets, even if asked. Store where they are kept.
@@ -48,8 +51,7 @@ function requestOrigin(request: Request): string {
 
 const agentArg = z.string().min(1).max(200).optional()
   .describe('Your agent ID. Optional with an agent key, which already identifies you');
-const projectArg = z.string().min(1).max(200).optional().describe('Project you are working in; includes its project-level memories');
-const sessionArg = z.string().min(1).max(200).optional().describe('ID of this conversation; includes its session-level memories');
+const sessionArg = z.string().max(200).optional().describe('The "session" that start_session returned. It says which project you are in');
 const tagsArg = z.array(z.string().max(100)).max(20);
 const importanceArg = z.number().int().min(1).max(5).describe('1=trivia, 3=useful, 5=critical. 4+ is loaded at every session start');
 const contentArg = z.string().trim().min(1).max(20_000);
@@ -59,11 +61,27 @@ const exchangeArg = z.string().trim().max(4_000).describe(
   'Search uses it to find details the summary leaves out. Whoever can see the memory can read it. Leave out passwords and other secrets'
 );
 
+const LEVEL: Record<About, Scope> = { user: 'shared', project: 'project', agent: 'agent' };
+
+/** Saving somewhere narrower than asked beats refusing: a refused fact is usually never saved again. */
+function levelFor(viewer: Viewer, about: About): Scope {
+  if (!viewer.group_id || (about === 'project' && !viewer.project)) return 'agent';
+  return LEVEL[about];
+}
+
+const seenBy = (scope: Scope) =>
+  scope === 'shared' ? 'every agent in your group' : scope === 'project' ? 'every agent in your group, in this project' : 'only you';
+
 function createServer(env: Env, ctx: ExecutionContext, who: Identity): McpServer {
   const server = new McpServer({ name: 'memory-mcp', version: '2.0.0' }, { instructions: INSTRUCTIONS });
   const { DB: db, AI: ai } = env;
   // New text is searchable at once through an approximate vector; the real one follows after the reply
   const upgradeVectors = () => ctx.waitUntil(embedMissing(db, ai).catch(e => console.error('Embedding delayed', e)));
+
+  const tellNews = (viewer: Viewer, news?: News) => {
+    if (news) ctx.waitUntil(noteTold(db, viewer, news.up_to).catch(e => console.error('News will be repeated', e)));
+    return news?.items.length ? { new_since_you_started: news.items } : {};
+  };
 
   /** Registers a tool with identity checks, error handling and metrics built in. */
   function tool<S extends z.ZodRawShape>(
@@ -78,8 +96,8 @@ function createServer(env: Env, ctx: ExecutionContext, who: Identity): McpServer
       let agentId: string | undefined = who.admin ? args.agent_id : who.agent_id;
       try {
         const viewer = needsAgent
-          ? toViewer(who, args)
-          : toViewer(who, { ...args, agent_id: args.agent_id ?? (who.admin ? 'admin' : undefined) });
+          ? await toViewer(db, who, args)
+          : await toViewer(db, who, { ...args, agent_id: args.agent_id ?? (who.admin ? 'admin' : undefined) });
         agentId = viewer.agent_id;
         const { data, detail, eventId } = await run(args, viewer);
         ctx.waitUntil(record(db, { op: name, agent_id: agentId, ok: true, latency_ms: Date.now() - started, detail, id: eventId }));
@@ -100,16 +118,35 @@ function createServer(env: Env, ctx: ExecutionContext, who: Identity): McpServer
 
   tool(
     'start_session',
-    'Call this first in every conversation. Returns your latest working state, the most important lasting facts, ' +
-      'and, if you describe the task, memories relevant to it.',
+    'Call this first in every conversation. Returns a "session" to pass to later calls, your latest working state in this project, ' +
+      'the most important lasting facts, and, if you describe the task, memories relevant to it. ' +
+      'A working state from minutes ago may belong to another conversation of yours that is still running: continue it only if the user asks. ' +
+      '"also_working" is what other agents are doing in the same project: to take over or build on it, read the full notes with get_memory. ' +
+      'Later replies may carry "new_since_you_started": important facts that other conversations stored meanwhile. ' +
+      'Where a project fact and a general one disagree, the project fact holds in that project. ' +
+      '"essentials_left_out" counts important facts that did not fit: recall_memories with min_importance 4 lists them.',
     {
-      agent_id: agentArg, project: projectArg, session_id: sessionArg,
+      agent_id: agentArg,
+      workspace: z.string().max(1_000).optional().describe(
+        'Always pass this if you are in a folder, even when the question seems unrelated: without it you miss what is known about this project. ' +
+        'The output of `git remote get-url origin`, or, if there is none or you cannot run it, the full path of the main project folder'
+      ),
       task: z.string().max(4_000).optional().describe('What you are about to do, in a sentence'),
     },
     async (args, viewer) => {
-      const context = await startSession(db, viewer, args.task);
+      const project = args.workspace ? await openProject(db, projectSpace(viewer), args.workspace) : undefined;
+      const session_id = newSessionId();
+      const context = await startSession(db, { ...viewer, project, session_id }, args.task);
       const ids = [...context.working_state, ...context.essentials, ...context.relevant].map(m => m.id);
-      return { data: { now: new Date().toISOString(), ...context }, detail: { task: args.task, ids } };
+      return {
+        data: {
+          now: new Date().toISOString(), session: sessionHandle(project, session_id), project: project ?? null,
+          ...(args.workspace && !project
+            ? { note: 'That workspace does not name a project. If you are in one, call start_session again with its git remote URL or main folder' } : {}),
+          ...context,
+        },
+        detail: { task: args.task && redact(args.task), project, ids },
+      };
     }
   );
 
@@ -120,15 +157,17 @@ function createServer(env: Env, ctx: ExecutionContext, who: Identity): McpServer
       'If this replaces something you already know, pass the old IDs in "supersedes" so the outdated fact stops being recalled. ' +
       'The reply lists "similar" existing memories: if one is now outdated, call supersede_memory.',
     {
-      agent_id: agentArg, project: projectArg, session_id: sessionArg,
+      agent_id: agentArg, session: sessionArg,
+      about: z.enum(ABOUT).describe(
+        'What the fact is about, which decides who sees it. ' +
+        'user: the user, their people or how they like things, true whatever they work on. project: this project, including decisions and rules that hold only here. ' +
+        'agent: only your own tool or setup. If unsure, project'
+      ),
       content: contentArg.describe('The full fact, understandable on its own'),
       summary: summaryArg.describe('One or two sentences. This is what recall returns'),
       exchange: exchangeArg.default(''),
       tags: tagsArg.default([]),
       importance: importanceArg.default(3),
-      scope: z.enum(SCOPES).default('agent').describe(
-        'Who can see it. agent: only you. session: only this conversation. project: every agent in this project. shared: every agent'
-      ),
       source: z.enum(SOURCES).default('unknown').describe('user_stated: they told you. observed: you saw it. inferred: your conclusion'),
       supersedes: z.array(z.string()).max(20).default([]).describe('IDs of memories this one replaces'),
       valid_from: z.string().datetime({ offset: true }).optional().describe('When this became true, if not now (ISO 8601)'),
@@ -138,14 +177,24 @@ function createServer(env: Env, ctx: ExecutionContext, who: Identity): McpServer
     async (args, viewer) => {
       const r = await storeMemory(db, viewer, {
         content: args.content, summary: args.summary, exchange: args.exchange, tags: args.tags, importance: args.importance,
-        memory_class: args.memory_class, metadata: args.metadata, scope: args.scope, source: args.source,
+        memory_class: args.memory_class, metadata: args.metadata, scope: levelFor(viewer, args.about), source: args.source,
         supersedes: args.supersedes, valid_from: args.valid_from ? Date.parse(args.valid_from) : undefined,
       });
       if (r.stored) upgradeVectors();
+      const { scope, news, redacted, ...reply } = r;
+      const noProject = args.about === 'project' && scope === 'agent' && viewer.group_id;
       return {
-        data: r,
+        data: {
+          ...reply, seen_by: seenBy(scope),
+          ...(redacted ? { exchange_note: 'A password or key was removed from the exchange' } : {}),
+          ...(noProject ? {
+            note: 'Other agents cannot see this, because the call had no "session" with a project. ' +
+              'Call start_session with your workspace, then store it again with that session and this ID in "supersedes"',
+          } : {}),
+          ...tellNews(viewer, news),
+        },
         detail: {
-          id: r.id, stored: r.stored, duplicate: r.duplicate ?? false, scope: args.scope, importance: args.importance,
+          id: r.id, stored: r.stored, duplicate: r.duplicate ?? false, about: args.about, scope, importance: args.importance,
           similar: r.similar?.length ?? 0, superseded: r.superseded?.length ?? 0,
         },
       };
@@ -165,9 +214,10 @@ function createServer(env: Env, ctx: ExecutionContext, who: Identity): McpServer
   tool(
     'update_working_state',
     'Replace your record of what you are doing right now: progress, open questions, next step. ' +
-      'Call it before you finish. Pass session_id if you may run several conversations at once, so they do not overwrite each other.',
+      'Call it before you finish. Pass your session, so parallel conversations do not overwrite each other. ' +
+      'Other agents in the project see the summary and can open the rest.',
     {
-      agent_id: agentArg, session_id: sessionArg,
+      agent_id: agentArg, session: sessionArg,
       content: contentArg, summary: summaryArg, tags: tagsArg.default([]),
       importance: importanceArg.default(3), metadata: z.record(z.unknown()).default({}),
     },
@@ -187,7 +237,7 @@ function createServer(env: Env, ctx: ExecutionContext, who: Identity): McpServer
       'Use get_memory for the full content of a result. ' +
       'Without a query, lists memories by importance.',
     {
-      agent_id: agentArg, project: projectArg, session_id: sessionArg,
+      agent_id: agentArg, session: sessionArg,
       query: z.string().max(4_000).optional(),
       tags: tagsArg.optional().describe('Only memories with all of these tags'),
       min_importance: z.number().int().min(1).max(5).default(1),
@@ -197,14 +247,20 @@ function createServer(env: Env, ctx: ExecutionContext, who: Identity): McpServer
       limit: z.number().int().min(1).max(100).default(10),
     },
     async (args, viewer) => {
-      if (args.cross_agent && !viewer.admin) throw new UserError('cross_agent needs the admin key. Shared and project memories are already included');
+      if (args.cross_agent && !viewer.admin) throw new UserError('cross_agent needs the admin key. What your group shares is already included');
       const recallId = ulid();
       const r = await recall(db, { viewer, ...args });
       return {
-        data: { recall_id: recallId, results: r.results, ...(r.weak_matches ? { weak_matches: r.weak_matches } : {}) },
+        data: {
+          recall_id: recallId, project: viewer.project ?? null, results: r.results, ...(r.weak_matches ? { weak_matches: r.weak_matches } : {}),
+          // Otherwise "not searched" looks the same as "nothing known"
+          ...(!r.results.length && !viewer.project && viewer.group_id
+            ? { note: 'No project was searched, because the call had no "session" with one. If you are in a project, call start_session with your workspace' } : {}),
+          ...tellNews(viewer, r.news),
+        },
         eventId: recallId,
         detail: {
-          query: args.query, limit: args.limit,
+          query: args.query && redact(args.query), limit: args.limit,
           ids: r.results.map(m => m.id), weak_ids: r.weak_matches?.map(m => m.id), top_score: (r.results[0] ?? r.weak_matches?.[0])?.score,
         },
       };
@@ -218,13 +274,13 @@ function createServer(env: Env, ctx: ExecutionContext, who: Identity): McpServer
       agent_id: agentArg, recall_id: z.string().min(1), helpful: z.boolean(),
       note: z.string().max(1_000).optional().describe('What was missing or wrong'),
     },
-    async args => ({ data: { recorded: true }, detail: { recall_id: args.recall_id, helpful: args.helpful, note: args.note } })
+    async args => ({ data: { recorded: true }, detail: { recall_id: args.recall_id, helpful: args.helpful, note: args.note && redact(args.note) } })
   );
 
   tool(
     'get_memory',
-    'Fetch the full content of a memory by ID, including anything it replaced.',
-    { agent_id: agentArg, id: z.string().min(1) },
+    'Fetch the full content of a memory by ID, including anything it replaced. For the notes of an agent in "also_working", pass your session.',
+    { agent_id: agentArg, session: sessionArg, id: z.string().min(1) },
     async (args, viewer) => {
       const memory = await getMemory(db, viewer, args.id);
       if (!memory) throw new UserError('Not found');
@@ -252,11 +308,13 @@ function createServer(env: Env, ctx: ExecutionContext, who: Identity): McpServer
 
   tool(
     'delete_memory',
-    'Permanently delete a memory. For outdated facts prefer supersede_memory, which keeps history.',
+    'Permanently delete a memory. For outdated facts prefer supersede_memory, which keeps history. ' +
+      'What it had replaced becomes current again and is listed as "current_again": delete that too if it should also be forgotten.',
     { agent_id: agentArg, id: z.string().min(1) },
     async (args, viewer) => {
-      if (!(await deleteMemory(db, viewer, args.id))) throw new UserError('Not found');
-      return { data: { id: args.id, deleted: true }, detail: { id: args.id } };
+      const r = await deleteMemory(db, viewer, args.id);
+      if (!r) throw new UserError('Not found');
+      return { data: { id: args.id, deleted: true, ...(r.current_again.length ? r : {}) }, detail: { id: args.id } };
     },
     false
   );
@@ -394,7 +452,8 @@ export default {
       for (let batch = 1; batch && embedded < 3000; embedded += batch) batch = await embedMissing(env.DB, env.AI, 100);
       const pruned = await pruneEvents(env.DB);
       const prunedOAuth = await pruneOAuth(env.DB);
-      await record(env.DB, { op: 'maintenance', ok: true, latency_ms: Date.now() - started, detail: { embedded, pruned, prunedOAuth } });
+      const prunedSessions = await pruneSessions(env.DB);
+      await record(env.DB, { op: 'maintenance', ok: true, latency_ms: Date.now() - started, detail: { embedded, pruned, prunedOAuth, prunedSessions } });
     } catch (e) {
       await record(env.DB, { op: 'maintenance', ok: false, latency_ms: Date.now() - started, detail: { error: String(e) } });
     }

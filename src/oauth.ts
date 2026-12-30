@@ -208,7 +208,8 @@ async function authorizePage(request: Request, env: Env): Promise<Response> {
   const params = new URL(request.url).searchParams;
   const checked = await checkAuthorize(env.DB, params);
   if ('problem' in checked) return errorPage(checked.problem, 400);
-  return html(approvalPage(checked, slug(checked.client.client_name), false));
+  const groups = await groupChoices(env.DB);
+  return html(approvalPage(checked, slug(checked.client.client_name), groups, groups[0]?.id ?? ''));
 }
 
 async function authorizeSubmit(request: Request, env: Env, origin: string): Promise<Response> {
@@ -217,19 +218,20 @@ async function authorizeSubmit(request: Request, env: Env, origin: string): Prom
   if ('problem' in checked) return errorPage(checked.problem, 400);
 
   const agentId = (form.get('agent_id') ?? '').trim().slice(0, 200);
-  const canShare = form.get('can_share') === '1' || form.get('can_share') === 'on';
-  if (!agentId) return html(approvalPage(checked, '', canShare, 'Give the agent a name.'), 400);
+  const groups = await groupChoices(env.DB);
+  const groupId = groups.find(g => g.id === form.get('group_id'))?.id ?? '';
+  if (!agentId) return html(approvalPage(checked, '', groups, groupId, 'Give the agent a name.'), 400);
   if (!(await adminKeyMatches(env, form.get('admin_key') ?? ''))) {
-    return html(approvalPage(checked, agentId, canShare, 'That admin key is not right.'), 401);
+    return html(approvalPage(checked, agentId, groups, groupId, 'That admin key is not right.'), 401);
   }
 
   const code = random('mcode_');
   await env.DB
     .prepare(
-      `INSERT INTO oauth_codes (code_hash, client_id, redirect_uri, code_challenge, agent_id, can_share, resource, expires_at)
+      `INSERT INTO oauth_codes (code_hash, client_id, redirect_uri, code_challenge, agent_id, group_id, resource, expires_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
     )
-    .bind(await sha256(code), checked.clientId, checked.redirectUri, checked.challenge, agentId, canShare ? 1 : 0, checked.resource, Date.now() + CODE_TTL)
+    .bind(await sha256(code), checked.clientId, checked.redirectUri, checked.challenge, agentId, groupId, checked.resource, Date.now() + CODE_TTL)
     .run();
   // iss lets RFC 9207 clients confirm the code came from the server they discovered
   return new Response(null, {
@@ -261,11 +263,11 @@ async function codeGrant(env: Env, form: URLSearchParams): Promise<Response> {
   if (verifier.length < 43 || verifier.length > 128) return error(400, 'invalid_grant', 'Malformed code_verifier');
 
   const row = await env.DB
-    .prepare(`SELECT code_hash, client_id, redirect_uri, code_challenge, agent_id, can_share, used_at, expires_at FROM oauth_codes WHERE code_hash = ?`)
+    .prepare(`SELECT code_hash, client_id, redirect_uri, code_challenge, agent_id, group_id, used_at, expires_at FROM oauth_codes WHERE code_hash = ?`)
     .bind(await sha256(code))
     .first<{
       code_hash: string; client_id: string; redirect_uri: string; code_challenge: string;
-      agent_id: string; can_share: number; used_at: number | null; expires_at: number;
+      agent_id: string; group_id: string; used_at: number | null; expires_at: number;
     }>();
   if (!row) return error(400, 'invalid_grant', 'Unknown authorization code');
   if (row.client_id !== clientId) return error(400, 'invalid_grant', 'The code was issued to another client');
@@ -281,7 +283,7 @@ async function codeGrant(env: Env, form: URLSearchParams): Promise<Response> {
   if (!used.meta.changes) return error(400, 'invalid_grant', 'Authorization code was already used');
   await env.DB.prepare(`UPDATE oauth_clients SET last_used_at = ? WHERE client_id = ?`).bind(Date.now(), clientId).run();
 
-  const credential = await createOAuthKey(env.DB, row.agent_id, row.can_share === 1, clientId);
+  const credential = await createOAuthKey(env.DB, row.agent_id, row.group_id, clientId);
   return json(await accessTokenResponse(env, credential.id, credential.refresh_token, clientId));
 }
 
@@ -349,7 +351,13 @@ function errorPage(message: string, status: number): Response {
   );
 }
 
-function approvalPage(auth: AuthorizeRequest, agentId: string, canShare: boolean, problem = ''): string {
+type GroupChoice = { id: string; name: string };
+
+async function groupChoices(db: D1Database): Promise<GroupChoice[]> {
+  return (await db.prepare(`SELECT id, name FROM share_groups ORDER BY created_at`).all<GroupChoice>()).results;
+}
+
+function approvalPage(auth: AuthorizeRequest, agentId: string, groups: GroupChoice[], groupId: string, problem = ''): string {
   let redirectOrigin = auth.redirectUri;
   try {
     redirectOrigin = new URL(auth.redirectUri).origin;
@@ -380,9 +388,7 @@ function approvalPage(auth: AuthorizeRequest, agentId: string, canShare: boolean
   h1 { font-size: 1.2rem; margin: 0 0 .35rem; }
   .sub { color: #8b8fa8; font-size: .875rem; line-height: 1.5; margin: 0 0 1.25rem; }
   label { display: block; font-size: .8rem; color: #8b8fa8; margin-bottom: .35rem; }
-  input[type=text], input[type=password] { width: 100%; padding: .6rem .75rem; background: #0f1117; border: 1px solid #2e3149; border-radius: 8px; color: #e2e4f0; font-size: .9rem; box-sizing: border-box; margin-bottom: 1rem; }
-  .check { display: flex; gap: .5rem; align-items: center; font-size: .82rem; color: #e2e4f0; margin-bottom: 1rem; }
-  .check input { width: auto; margin: 0; }
+  input[type=text], input[type=password], select { width: 100%; padding: .6rem .75rem; background: #0f1117; border: 1px solid #2e3149; border-radius: 8px; color: #e2e4f0; font-size: .9rem; box-sizing: border-box; margin-bottom: 1rem; }
   button { width: 100%; padding: .6rem 1rem; background: #6c8eff; color: #fff; border: none; border-radius: 8px; font-size: .9rem; font-weight: 600; cursor: pointer; }
   button:hover { background: #8aa3ff; }
   .problem { border-left: 3px solid #ff6b6b; background: #22253a; padding: .6rem .8rem; font-size: .82rem; margin-bottom: 1rem; }
@@ -398,7 +404,11 @@ function approvalPage(auth: AuthorizeRequest, agentId: string, canShare: boolean
       ${hidden}
       <label for="agent_id">Agent name</label>
       <input type="text" id="agent_id" name="agent_id" value="${escapeHtml(agentId)}" placeholder="claude-code" maxlength="200" required>
-      <label class="check"><input type="checkbox" name="can_share" value="1"${canShare ? ' checked' : ''}> Can write shared and project memories</label>
+      ${groups.length ? `<label for="group_id">Share memories with (an agent already in a group stays there)</label>
+      <select id="group_id" name="group_id">
+        ${[...groups, { id: '', name: 'Nobody' }].map(g =>
+          `<option value="${escapeHtml(g.id)}"${g.id === groupId ? ' selected' : ''}>${escapeHtml(g.name)}</option>`).join('')}
+      </select>` : ''}
       <label for="admin_key">Admin key</label>
       <input type="password" id="admin_key" name="admin_key" placeholder="Bearer token" autocomplete="off" required>
       <button type="submit">Approve</button>

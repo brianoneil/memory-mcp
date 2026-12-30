@@ -34,18 +34,34 @@ export const COLUMNS = `m.id, m.agent_id, m.summary, m.tags, m.importance, m.mem
 
 const cache = new WeakMap<D1Database, Map<string, Snapshot>>();
 
-/** The single definition of which memories a viewer may see in recall. */
-export function visibleTo(v: Viewer, crossAgent = false): Clause {
+/**
+ * The single definition of which memories a viewer may see in recall. With `anySession` it covers all of the agent's own
+ * sessions, so that they share one copy in RAM; isOtherSession() then hides the rest.
+ */
+export function visibleTo(v: Viewer, crossAgent = false, anySession = false): Clause {
   if (crossAgent && v.admin) return { sql: '1=1', args: [] };
-  const parts = [`m.scope = 'shared'`, `(m.scope = 'agent' AND m.agent_id = ?)`];
+  const parts = [`(m.scope = 'agent' AND m.agent_id = ?)`];
   const args: string[] = [v.agent_id];
-  if (v.project) { parts.push(`(m.scope = 'project' AND m.scope_id = ?)`); args.push(v.project); }
-  if (v.session_id) {
-    parts.push(`(m.scope = 'session' AND m.agent_id = ? AND m.scope_id = ?)`);
+  if (v.group_id) { parts.push(`(m.scope = 'shared' AND m.group_id = ?)`); args.push(v.group_id); }
+  if (v.group_id && v.project) {
+    // The project may have been renamed since this session started
+    parts.push(`(m.scope = 'project' AND m.group_id = ? AND m.scope_id = COALESCE(
+      (SELECT project FROM project_aliases WHERE group_id = ? AND alias = ?), ?))`);
+    args.push(v.group_id, v.group_id, v.project, v.project);
+  }
+  if (anySession) {
+    parts.push(`(m.scope = 'session' AND m.agent_id = ?)`);
+    args.push(v.agent_id);
+  } else if (v.session_id) {
+    // Not by project, which may have been renamed since
+    parts.push(`(m.scope = 'session' AND m.agent_id = ? AND substr(m.scope_id, instr(m.scope_id, ':') + 1) = ?)`);
     args.push(v.agent_id, v.session_id);
   }
   return { sql: `(${parts.join(' OR ')})`, args };
 }
+
+export const isOtherSession = (m: CachedMemory, v: Viewer) =>
+  m.scope === 'session' && (!v.session_id || !m.scope_id.endsWith(`:${v.session_id}`));
 
 function unpack(encoded: string | null): Packed | null {
   if (!encoded) return null;
@@ -65,13 +81,13 @@ export function toCached({ vector, own, fact, tags, ...rest }: DbRow): CachedMem
 }
 
 /**
- * Current memories visible to the viewer. `extra` statements run in the same trip and the same
+ * Current memories visible to the viewer, plus those of the agent's other sessions. `extra` statements run in the same trip and the same
  * database snapshot; their results are returned in order.
  */
 export async function visibleMemories(
   db: D1Database, viewer: Viewer, crossAgent = false, extra: D1PreparedStatement[] = []
 ): Promise<{ memories: Map<string, CachedMemory>; extra: D1Result<any>[] }> {
-  const visible = visibleTo(viewer, crossAgent);
+  const visible = visibleTo(viewer, crossAgent, true);
   const key = JSON.stringify([visible.sql, visible.args]);
   let snapshots = cache.get(db);
   if (!snapshots) cache.set(db, (snapshots = new Map()));

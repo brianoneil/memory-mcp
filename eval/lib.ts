@@ -33,12 +33,12 @@ export async function setup() {
   return { db, baselineDb: proxy.env.BASELINE_DB, ai, dispose: proxy.dispose };
 }
 
-/** `upTo` stops early, e.g. '0003' gives the original schema. */
-export async function migrate(db: D1Database, upTo = '9999') {
-  for (const file of readdirSync('migrations').sort().filter(f => f.slice(0, 4) <= upTo)) {
+/** `upTo` stops early, e.g. '0003' gives the original schema. `from` continues from there. */
+export async function migrate(db: D1Database, upTo = '9999', from = '0000') {
+  for (const file of readdirSync('migrations').sort().filter(f => f.slice(0, 4) >= from && f.slice(0, 4) <= upTo)) {
     const sql = readFileSync(`migrations/${file}`, 'utf8').replace(/--.*$/gm, '');
     // Split only where a new top-level statement starts, keeping trigger bodies whole
-    for (const stmt of sql.split(/;\s*(?=CREATE|ALTER|DROP|INSERT INTO memories_fts\(memories_fts\) |INSERT INTO memory_changes \(memory_id, rev\) SELECT id, rowid|$)/)) {
+    for (const stmt of sql.split(/;\s*(?=CREATE|ALTER|DROP|UPDATE \w+ SET group_id = 'default'|INSERT INTO (?:share_groups|group_members|projects) |INSERT INTO memories_fts\(memories_fts\) |INSERT INTO memory_changes \(memory_id, rev\) SELECT id, rowid|$)/)) {
       if (stmt.trim()) await db.prepare(stmt).run();
     }
   }

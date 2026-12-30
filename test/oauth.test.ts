@@ -68,11 +68,11 @@ async function register(name = 'Claude Code', uri = redirect): Promise<string> {
   return r.json().client_id;
 }
 
-async function approve(clientId: string, adminKey = 'admin-key', agentId = 'claude-code'): Promise<string> {
+async function approve(clientId: string, adminKey = 'admin-key', agentId = 'claude-code', groupId = ''): Promise<string> {
   const form = params(clientId);
   form.set('agent_id', agentId);
   form.set('admin_key', adminKey);
-  form.set('can_share', '1');
+  form.set('group_id', groupId);
   const r = await request('POST', '/authorize', {
     body: form.toString(),
     contentType: 'application/x-www-form-urlencoded',
@@ -241,6 +241,7 @@ describe('tokens', () => {
     const tokens = (await exchange(await approve(clientId), clientId)).json();
 
     const stored = await mcp(tokens.access_token, 'store_memory', {
+      about: 'agent',
       content: 'OAuth tokens work',
       summary: 'OAuth tokens work',
     });
@@ -261,7 +262,7 @@ describe('tokens', () => {
     expect(next.access_token).not.toBe(first.access_token);
     expect(next.refresh_token).toBe(first.refresh_token);
 
-    const stored = await mcp(next.access_token, 'store_memory', { content: 'refreshed', summary: 'refreshed' });
+    const stored = await mcp(next.access_token, 'store_memory', { about: 'agent', content: 'refreshed', summary: 'refreshed' });
     expect(stored.status).toBe(200);
 
     const again = await refresh(first.refresh_token, clientId);
@@ -271,7 +272,7 @@ describe('tokens', () => {
   test('the refresh token is not a bearer token', async () => {
     const clientId = await register();
     const tokens = (await exchange(await approve(clientId), clientId)).json();
-    const r = await mcp(tokens.refresh_token, 'store_memory', { content: 'nope', summary: 'nope' });
+    const r = await mcp(tokens.refresh_token, 'store_memory', { about: 'agent', content: 'nope', summary: 'nope' });
     expect(r.status).toBe(401);
   });
 
@@ -281,10 +282,10 @@ describe('tokens', () => {
 
     const keys = (await admin('GET', '/api/keys')).json();
     const row = keys.find((k: any) => k.kind === 'oauth' && k.agent_id === 'claude-code');
-    expect(row).toMatchObject({ client_name: 'Claude Code', can_share: 1 });
+    expect(row).toMatchObject({ client_name: 'Claude Code' });
 
     await admin('DELETE', `/api/keys/${row.id}`);
-    expect((await mcp(tokens.access_token, 'store_memory', { content: 'no', summary: 'no' })).status).toBe(401);
+    expect((await mcp(tokens.access_token, 'store_memory', { about: 'agent', content: 'no', summary: 'no' })).status).toBe(401);
     expect((await refresh(tokens.refresh_token, clientId)).status).toBe(400);
   });
 
@@ -294,4 +295,20 @@ describe('tokens', () => {
     const other = await register('Other app');
     expect((await refresh(tokens.refresh_token, other)).status).toBe(400);
   });
+});
+
+test('the approval page offers the share groups, and the agent joins the chosen one', async () => {
+  const { id } = (await admin('POST', '/api/groups', { name: 'My <agents>' })).json();
+  const clientId = await register();
+  const page = await request('GET', `/authorize?${params(clientId)}`);
+  expect(page.text).toContain(`<option value="${id}" selected>My &lt;agents&gt;</option>`);
+  await exchange(await approve(clientId, 'admin-key', 'claude-code', id), clientId);
+  await exchange(await approve(clientId, 'admin-key', 'loner', 'no-such-group'), clientId);
+  // Deleted while the code was on its way: the agent still gets in, just without a group
+  const { id: gone } = (await admin('POST', '/api/groups', { name: 'short-lived' })).json();
+  const code = await approve(clientId, 'admin-key', 'late', gone);
+  await admin('DELETE', `/api/groups/${gone}`);
+  expect((await exchange(code, clientId)).status).toBe(200);
+  await admin('DELETE', `/api/keys/${(await admin('GET', '/api/keys')).json().find((k: any) => k.agent_id === 'late').id}`);
+  expect((await admin('GET', '/api/groups')).json().agents).toEqual([{ agent_id: 'claude-code', group_id: id }, { agent_id: 'loner', group_id: null }]);
 });

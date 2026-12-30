@@ -12,7 +12,7 @@ let dispose: () => Promise<void>;
 beforeAll(async () => { ({ db, dispose } = await openDb()); });
 afterAll(() => dispose());
 
-const me: Viewer = { agent_id: 'agent', admin: false, can_share: false };
+const me: Viewer = { agent_id: 'agent', admin: false, group_id: '' };
 
 beforeEach(async () => {
   await clear(db);

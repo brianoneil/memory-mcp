@@ -5,10 +5,11 @@ import { encodeVector } from '../src/embed.js';
 import { search } from '../src/search.js';
 import { toCached } from '../src/snapshot.js';
 import { Env } from '../src/types.js';
-import { brokenAi, clear, fakeAi, openDb } from './helpers.js';
+import { brokenAi, clear, client, fakeAi, openDb } from './helpers.js';
 
 let env: Env;
 let dispose: () => Promise<void>;
+const { http, rpc, call, newKey, newGroup, store, open, find } = client(() => env);
 beforeAll(async () => {
   const opened = await openDb();
   dispose = opened.dispose;
@@ -16,39 +17,6 @@ beforeAll(async () => {
 });
 afterAll(() => dispose());
 beforeEach(async () => { await clear(env.DB); env.AI = fakeAi(); });
-
-async function http(method: string, path: string, body?: unknown, key: string | null = 'admin-key', on: Env = env) {
-  const pending: Promise<unknown>[] = [];
-  const ctx = { waitUntil: (p: Promise<unknown>) => pending.push(p), passThroughOnException() {} } as unknown as ExecutionContext;
-  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-  if (key) headers.Authorization = `Bearer ${key}`;
-  const req = new Request(`http://test${path}`, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
-  const res = await worker.fetch!(req as any, on, ctx);
-  const text = await res.text();
-  await Promise.all(pending);
-  return { status: res.status, text, json: () => JSON.parse(text.startsWith('event:') ? text.match(/^data: (.*)$/m)![1]! : text) };
-}
-
-async function rpc(key: string, method: string, params: object) {
-  return (await http('POST', '/mcp', { jsonrpc: '2.0', id: 1, method, params }, key)).json();
-}
-
-/** Calls a tool; throws the tool's error message if it failed. */
-async function call(key: string, name: string, args: object = {}): Promise<any> {
-  const r = await rpc(key, 'tools/call', { name, arguments: args });
-  if (r.error) throw new Error(r.error.message);
-  const text = r.result.content[0].text;
-  let data: any;
-  try { data = JSON.parse(text); } catch { throw new Error(text); }
-  if (r.result.isError) throw new Error(data.error);
-  return data;
-}
-
-const newKey = async (agent_id: string, can_share = false): Promise<string> =>
-  (await http('POST', '/api/keys', { agent_id, can_share })).json().key;
-const store = (key: string, content: string, extra: object = {}) => call(key, 'store_memory', { content, summary: content, ...extra });
-const find = async (key: string, query: string, extra: object = {}): Promise<string[]> =>
-  (await call(key, 'recall_memories', { query, ...extra })).results.map((r: any) => r.summary);
 
 describe('access', () => {
   test('rejects missing, wrong and revoked keys', async () => {
@@ -101,50 +69,6 @@ describe('access', () => {
   });
 });
 
-describe('levels: who can see a memory', () => {
-  test('each level reaches exactly the right agents', async () => {
-    const [ann, bob] = [await newKey('ann', true), await newKey('bob')];
-    await store(ann, 'zebra shared fact', { scope: 'shared' });
-    await store(ann, 'zebra project fact', { scope: 'project', project: 'apollo' });
-    await store(ann, 'zebra agent fact', { scope: 'agent' });
-    await store(ann, 'zebra session fact', { scope: 'session', session_id: 's1' });
-    const sees = async (key: string, ctx: object) =>
-      (await find(key, 'zebra fact', ctx)).map(s => s.split(' ')[1]).sort();
-
-    expect(await sees(ann, {})).toEqual(['agent', 'shared']);
-    expect(await sees(ann, { project: 'apollo', session_id: 's1' })).toEqual(['agent', 'project', 'session', 'shared']);
-    expect(await sees(ann, { session_id: 's2' })).toEqual(['agent', 'shared']);
-    expect(await sees(bob, {})).toEqual(['shared']);
-    expect(await sees(bob, { project: 'apollo', session_id: 's1' })).toEqual(['project', 'shared']);
-    expect(await sees(bob, { project: 'gemini' })).toEqual(['shared']);
-    expect(await sees('admin-key', { agent_id: 'bob', cross_agent: true })).toHaveLength(4);
-  });
-
-  test('writing shared or project memories needs permission, and only the author can change them', async () => {
-    const [ann, bob] = [await newKey('ann', true), await newKey('bob')];
-    await expect(store(bob, 'x', { scope: 'shared' })).rejects.toThrow('cannot write shared');
-    await expect(store(bob, 'x', { scope: 'project', project: 'p' })).rejects.toThrow('cannot write project');
-    const { id } = await store(ann, 'shared truth', { scope: 'shared' });
-    expect((await call(bob, 'get_memory', { id })).agent_id).toBe('ann');
-    await expect(call(bob, 'update_memory', { id, content: 'lies' })).rejects.toThrow('Only the agent that wrote');
-    await expect(call(bob, 'delete_memory', { id })).rejects.toThrow('Only the agent that wrote');
-  });
-
-  test('project and session levels need their ID', async () => {
-    const ann = await newKey('ann', true);
-    await expect(store(ann, 'x', { scope: 'project' })).rejects.toThrow('needs a project');
-    await expect(store(ann, 'x', { scope: 'session' })).rejects.toThrow('needs a session_id');
-  });
-
-  test('a narrow memory cannot retire a widely shared one', async () => {
-    const ann = await newKey('ann', true);
-    const { id } = await store(ann, 'office wifi is Heron', { scope: 'shared' });
-    await expect(store(ann, 'office wifi is Egret', { supersedes: [id] })).rejects.toThrow('others would lose the fact');
-    const narrow = await store(ann, 'office wifi is Egret');
-    await expect(call(ann, 'supersede_memory', { old_id: id, new_id: narrow.id })).rejects.toThrow('others would lose the fact');
-  });
-});
-
 describe('levels: importance', () => {
   test('every level 1-5 can be stored, filtered and updated; others are refused', async () => {
     const ann = await newKey('ann');
@@ -171,6 +95,17 @@ describe('levels: importance', () => {
     for (const importance of [1, 2, 3, 4, 5]) await store(ann, `fact at level ${importance} ${'abcde'[importance - 1]}`, { importance });
     const s = await call(ann, 'start_session');
     expect(s.essentials.map((m: any) => m.importance)).toEqual([5, 4]);
+  });
+
+  test('a busy project cannot push facts about the user out of the session start', async () => {
+    const ann = await newKey('ann', await newGroup());
+    const session = await open(ann, '/code/apollo');
+    await store(ann, 'the user is allergic to peanuts', { about: 'user', importance: 4 });
+    for (let i = 0; i < 12; i++) await store(ann, `apollo rule ${i}`, { about: 'project', session, importance: 5 });
+    const { essentials, essentials_left_out } = await call(ann, 'start_session', { workspace: '/code/apollo' });
+    expect(essentials_left_out).toBe(4);
+    expect(essentials.filter((m: any) => m.scope === 'project')).toHaveLength(8);
+    expect(essentials.map((m: any) => m.summary)).toContain('the user is allergic to peanuts');
   });
 });
 
@@ -237,7 +172,7 @@ describe('search', () => {
     });
     const all = [1, 2, 3, 4, 5, 6].map(n => memory(`repeat ${n}`, at(0.8, 0.6))).concat(memory('different', at(0.79, 0, 0.61)));
     const question = Float32Array.from(at(1));
-    const { results } = search(new Map(all.map(m => [m.id, m])), { viewer: { agent_id: 'ann', admin: false, can_share: false }, limit: 5 },
+    const { results } = search(new Map(all.map(m => [m.id, m])), { viewer: { agent_id: 'ann', admin: false, group_id: '' }, limit: 5 },
       'a question', { gemma: question, own: question }, []);
     expect(results.map(r => r.id).slice(0, 2)).toEqual(['repeat 1', 'different']);
   });
@@ -292,7 +227,8 @@ describe('in-memory copies are never stale', () => {
   };
 
   test('every kind of change made through one instance is seen at once by another', async () => {
-    const [ann, bob] = [await newKey('ann', true), await newKey('bob')];
+    const team = await newGroup();
+    const [ann, bob] = [await newKey('ann', team), await newKey('bob', team)];
     const b = otherInstance();
     expect(await findOn(b, ann, 'dog')).toEqual([]); // warm the other copy while empty
     expect(await findOn(b, bob, 'dog')).toEqual([]);
@@ -304,13 +240,16 @@ describe('in-memory copies are never stale', () => {
     await call(ann, 'update_memory', { id, content: 'the dog is called Waffles', summary: 'the dog is called Waffles' });
     expect(await findOn(b, ann, 'dog')).toEqual(['the dog is called Waffles']);
 
-    const next = await store(ann, 'the dog is called Pickle', { scope: 'shared', supersedes: [id] });
+    const next = await store(ann, 'the dog is called Pickle', { about: 'user', supersedes: [id] });
     expect(await findOn(b, ann, 'dog')).toEqual(['the dog is called Pickle']);
     expect(await findOn(b, bob, 'dog')).toEqual(['the dog is called Pickle']);
 
-    await call(ann, 'delete_memory', { id: next.id });
-    expect(await findOn(b, ann, 'dog')).toEqual([]);
+    // What it had replaced comes back, for its author
+    expect((await call(ann, 'delete_memory', { id: next.id })).current_again).toEqual([{ id, summary: 'the dog is called Waffles' }]);
+    expect(await findOn(b, ann, 'dog')).toEqual(['the dog is called Waffles']);
     expect(await findOn(b, bob, 'dog')).toEqual([]);
+    await call(ann, 'delete_memory', { id });
+    expect(await findOn(b, ann, 'dog')).toEqual([]);
   });
 
   test('many reads and writes at once end up consistent', async () => {
@@ -323,30 +262,13 @@ describe('in-memory copies are never stale', () => {
     }
   });
 
-  test('the dashboard can turn sharing on and off for a key', async () => {
-    const key = await newKey('ann');
+  test('a revoked key, or one taken out of its group, loses access at once on an instance that remembers it', async () => {
+    const key = await newKey('ann', await newGroup());
     const b = otherInstance();
-    const share = { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'store_memory', arguments: { content: 'x', summary: 'x', scope: 'shared' } } };
-    expect((await http('POST', '/mcp', share, key, b)).text).toContain('cannot write shared');
-    const [{ id }] = (await http('GET', '/api/keys')).json();
-    expect((await http('PATCH', `/api/keys/${id}`, { can_share: true })).status).toBe(200);
-    expect((await http('GET', '/api/keys')).json()[0].can_share).toBe(1);
-    expect((await http('POST', '/mcp', share, key, b)).text).not.toContain('cannot write shared');
-    await http('PATCH', `/api/keys/${id}`, { can_share: false });
-    expect((await http('POST', '/mcp', share, key, b)).text).toContain('cannot write shared');
-    expect((await http('PATCH', `/api/keys/${id}`, { can_share: 'yes' })).status).toBe(400);
-    await http('DELETE', `/api/keys/${id}`);
-    expect((await http('PATCH', `/api/keys/${id}`, { can_share: true })).status).toBe(400);
-  });
-
-  test('a revoked or downgraded key loses access at once on an instance that remembers it', async () => {
-    const key = await newKey('ann', true);
-    const b = otherInstance();
-    await store(key, 'the safe code is 1234');
+    await store(key, 'the safe code is 1234', { about: 'user' });
     expect(await findOn(b, key, 'safe code')).toHaveLength(1);
-    await env.DB.prepare(`UPDATE agent_keys SET can_share = 0`).run();
-    const share = { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'store_memory', arguments: { content: 'x', summary: 'x', scope: 'shared' } } };
-    expect((await http('POST', '/mcp', share, key, b)).text).toContain('cannot write shared');
+    await env.DB.prepare(`DELETE FROM group_members`).run();
+    expect(await findOn(b, key, 'safe code')).toEqual([]);
     await env.DB.prepare(`UPDATE agent_keys SET revoked_at = 1`).run();
     const read = { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'recall_memories', arguments: { query: 'safe code' } } };
     const r = await http('POST', '/mcp', read, key, b);
@@ -378,7 +300,7 @@ describe('facts that change', () => {
   test('exact duplicates are not stored twice, but a retired fact can become true again', async () => {
     const ann = await newKey('ann');
     const a = await store(ann, 'Lives in Boston');
-    expect(await store(ann, ' lives in boston ')).toEqual({ id: a.id, stored: false, duplicate: true });
+    expect(await store(ann, ' lives in boston ')).toMatchObject({ id: a.id, stored: false, duplicate: true });
     await store(ann, 'Lives in Denver', { supersedes: [a.id] });
     expect((await store(ann, 'Lives in Boston')).stored).toBe(true);
   });
@@ -387,12 +309,15 @@ describe('facts that change', () => {
 describe('working state', () => {
   const save = (key: string, text: string, extra = {}) => call(key, 'update_working_state', { content: text, summary: text, ...extra });
 
-  test('parallel sessions do not overwrite each other, and a new session sees them', async () => {
+  test('parallel sessions do not overwrite each other, and a new session in that project sees them', async () => {
     const ann = await newKey('ann');
-    await Promise.all([save(ann, 'fixing login', { session_id: 's1' }), save(ann, 'writing docs', { session_id: 's2' })]);
-    expect((await save(ann, 'login fixed', { session_id: 's1' })).replaced).toBe(1);
-    const s = await call(ann, 'start_session', { session_id: 's3' });
-    expect(s.working_state.map((w: any) => w.content).sort()).toEqual(['login fixed', 'writing docs']);
+    const [s1, s2, elsewhere] = [await open(ann, '/code/apollo'), await open(ann, '/code/apollo'), await open(ann, '/code/gemini')];
+    await Promise.all([save(ann, 'fixing login', { session: s1 }), save(ann, 'writing docs', { session: s2 }), save(ann, 'other work', { session: elsewhere })]);
+    expect((await save(ann, 'login fixed', { session: s1 })).replaced).toBe(1);
+    const states = async (workspace?: string) =>
+      (await call(ann, 'start_session', { workspace })).working_state.map((w: any) => w.content).sort();
+    expect(await states('/code/apollo')).toEqual(['login fixed', 'writing docs']);
+    expect(await states()).toEqual(['login fixed', 'other work', 'writing docs']);
   });
 
   test('concurrent updates to one slot leave exactly one', async () => {

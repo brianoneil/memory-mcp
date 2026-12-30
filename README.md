@@ -30,26 +30,47 @@ Create one for it in the dashboard (`/`, sign in with the admin key), then:
 } } }
 ```
 
+Put it in a [share group](#share-groups) so it shares memories with your other agents: choose the group when creating the key or on the approval page.
+
 Then paste [AGENTS-snippet.md](AGENTS-snippet.md) into the project's `AGENTS.md`. Claude Code reads that file when the project has no `CLAUDE.md`; if it has one, add a line `@AGENTS.md` to it. **Codex needs this**: it hardly uses memory on the server's own instructions.
 
-An agent key can only act as its own agent. It cannot use the dashboard, approve changes, or write shared and project memories unless you allow that when creating it. The admin key (`API_KEY` secret) can do everything; keep it out of agents.
+An agent key can only act as its own agent. It cannot use the dashboard or approve changes, and it shares memories only with its own group. The admin key (`API_KEY` secret) can do everything; keep it out of agents.
 
 ## How it behaves
 
 | Tool | Use |
 |---|---|
-| `start_session` | Call first: where you left off, what always matters, what bears on this task |
+| `start_session` | Call first, with the `workspace`: where you left off, what always matters, what bears on this task, and what other agents are doing in the project. Returns the `session` to pass to later calls |
 | `recall_memories` | Search by meaning and keywords |
-| `store_memory` | Save one lasting fact, with the `exchange` it came from. Flags similar memories so outdated ones can be retired |
+| `store_memory` | Save one lasting fact, saying what it is `about`, with the `exchange` it came from. Flags similar memories so outdated ones can be retired |
 | `supersede_memory` | Retire an outdated fact but keep it as history |
-| `update_working_state` | Save what you are doing now, one slot per `session_id` |
+| `update_working_state` | Save what you are doing now, one slot per `session` |
 | `get_memory`, `update_memory`, `delete_memory` | Full content, corrections, removal |
 | `consolidate_memories` | Look for duplicates and contradictions. Only ever makes suggestions |
 | `recall_feedback` | Report whether a search helped |
 
-**Visibility** (`scope`): `agent` (default, only the author), `session` (only that conversation), `project` (every agent that passes the same `project`), `shared` (everyone). Only the author can change a memory. Project names are not secret: any agent can pass any project name.
+### Share groups
 
-**Exchange**: the words a memory came from, usually the message that stated it and the one before. Search reads them along with the fact, and `get_memory` returns them. This matters: a one-line fact leaves out details people later ask about, and on the benchmark the right memory is in the top five for 90% of questions with the exchange and 83% without. It also means conversation text is stored, readable by whoever can see the memory, so agents are told to leave secrets out. It is optional.
+Agents in a group see each other's memories. You put agents in groups in the dashboard, one group each. Agents are never asked who may see a memory, because they answer that badly. They say what it is `about`:
+
+| `about` | Who sees it | Stored as `scope` |
+|---|---|---|
+| `user` | The whole group, in every project | `shared` |
+| `project` | The whole group, while in that project | `project` |
+| `agent` | Only the agent that wrote it | `agent` |
+
+- **Loaded at session start**: importance 4 and 5, up to eight from each level, so a busy project cannot push out what is known about you.
+- **Which project**: `start_session` takes the git remote or the main folder and works out the project, so every clone and worktree of a repository is the same one. It returns a `session` such as `memory-mcp:k3f9ab`. Repositories with the same name but another owner stay apart.
+- **No project known**: a `project` fact is kept private, and the reply says how to share it. An agent in no group keeps everything private.
+- **Working state** belongs to one session. The same agent is offered it again for 30 days, and others in the project see its summary for 24 hours, as `also_working`. With their own session they can open the full notes through `get_memory`, to take work over.
+- **News**: replies to `store_memory` and `recall_memories` carry up to three important facts (4 and 5) that other conversations stored since this one began, as `new_since_you_started`. Each is told once per conversation. This also works between conversations of one agent.
+- **Passwords and keys** are refused in a memory's text and cut out of its exchange and of logged searches (`src/secrets.ts`). It knows common formats and labelled values, not every secret
+- **Changing shared facts**: anyone in the group can retire an outdated one, which keeps its history. Only the author can rewrite or delete it. Deleting a memory brings back what it had replaced.
+- **In the dashboard** you can rename a project or merge two (a merge cannot be split again), move a memory between private, project and group, and restore an outdated one.
+
+The group is the boundary. Projects inside it keep results relevant but are not secret: any agent in the group can name any of its projects. An agent that leaves a group stops seeing its memories, including those it wrote, and they stay with the group.
+
+**Exchange**: the words a memory came from, usually the message that stated it and the one before. Search reads them along with the fact, and `get_memory` returns them. This matters: a one-line fact leaves out details people later ask about, and on the benchmark the right memory is in the top five for 90% of questions with the exchange and 83% without. It also means conversation text is stored, readable by whoever can see the memory, so agents are told to leave secrets out, and those the server recognises are removed. It is optional.
 
 **Importance** (1–5): 4 and 5 load at every session start. In search it only breaks near-ties, so an important but unrelated memory never outranks the right answer.
 
@@ -91,7 +112,7 @@ npm run backup            # memories to backups/ (not in git)
 
 Run the eval before and after changing anything in `src/search.ts`. LoCoMo conversations 0–4 are for tuning; do not tune against 5–9, or the held-out score stops meaning anything. A few questions decide each percentage point, so do not chase small differences. LoCoMo is CC BY-NC 4.0 and is downloaded, not included.
 
-Deploy with `npx wrangler d1 migrations apply memory-mcp-v2 --remote`, then `npx wrangler deploy`.
+Deploy with `npx wrangler d1 migrations apply memory-mcp-v2 --remote`, then `npx wrangler deploy`. Migration 0009 puts every existing agent in one group, because until then all of them could read shared memories.
 
 ## Tune the instructions
 

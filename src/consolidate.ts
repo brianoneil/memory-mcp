@@ -1,5 +1,6 @@
 import { ulid } from 'ulid';
 import { Vector, embedMemories, memoryText, similarity } from './embed.js';
+import { onlyAuthor } from './groups.js';
 import { ProposalDraft, markStaleProposals, saveProposals } from './proposals.js';
 import { Memory, MemoryRow, rowToMemory } from './types.js';
 
@@ -81,8 +82,8 @@ const byAge = (a: Memory, b: Memory) => recordedAt(a) - recordedAt(b) || (a.id <
 
 function draft(kind: ProposalDraft['kind'], memories: Memory[], rest: Pick<ProposalDraft,
   'reason' | 'content' | 'summary' | 'tags' | 'importance' | 'metadata' | 'memory_created_at'>): ProposalDraft {
-  const { agent_id, scope, scope_id } = memories[0]!;
-  return { kind, agent_id, scope, scope_id, sources: memories.map(m => ({ id: m.id, updated_at: m.updated_at })), ...rest };
+  const { agent_id, scope, scope_id, group_id } = memories[0]!;
+  return { kind, agent_id, scope, scope_id, group_id, sources: memories.map(m => ({ id: m.id, updated_at: m.updated_at })), ...rest };
 }
 
 const conflictDraft = (older: Memory, newer: Memory, confidence: number) => draft('supersede', [older, newer], {
@@ -157,7 +158,8 @@ export async function runConsolidation(
 
     // Only current long_term memories (working_state is replaced, not merged) that are
     // not already waiting for review in another proposal
-    const agentFilter = agentId ? ` AND m.agent_id = ?` : '';
+    const agentFilter = agentId
+      ? ` AND (m.agent_id = ? OR (m.scope IN ('shared', 'project') AND m.group_id = (SELECT group_id FROM group_members WHERE agent_id = ?)))` : '';
     const rows = await db
       .prepare(
         `SELECT m.* FROM memories m
@@ -168,17 +170,17 @@ export async function runConsolidation(
              WHERE p.status = 'pending')
          ORDER BY m.created_at, m.id`
       )
-      .bind(...(agentId ? [agentId] : []))
+      .bind(...(agentId ? [agentId, agentId] : []))
       .all<MemoryRow>();
     result.memories_reviewed = rows.results.length;
 
     // Stored vectors include the exchange, so compare vectors of the facts alone
     const facts = rows.results.map(rowToMemory);
     const vectors = await embedMemories(ai, facts.map(memoryText));
-    // Never compare across agents or levels: merging could expose a private memory
+    // Never compare across levels, or private memories of different agents: merging could expose one
     const byLevel = new Map<string, WithVector[]>();
     for (const [i, row] of facts.entries()) {
-      const key = JSON.stringify([row.agent_id, row.scope, row.scope_id]);
+      const key = JSON.stringify([onlyAuthor(row.scope) ? row.agent_id : row.group_id, row.scope, row.scope_id]);
       const list = byLevel.get(key) ?? [];
       list.push({ ...row, vector: vectors[i]! });
       byLevel.set(key, list);

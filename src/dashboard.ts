@@ -603,13 +603,54 @@ select { background: var(--surface2); color: var(--text); border: 1px solid var(
       </div>
     </div>
 
+    <!-- Share groups -->
+    <details class="consol-panel">
+      <summary style="cursor:pointer;font-size:.9rem;font-weight:600">Share groups</summary>
+      <p style="margin-top:.75rem">Agents in a group see each other's memories: facts about you everywhere, facts about a project only while working in it. Facts about an agent's own setup stay private, and so does everything from an agent in no group.</p>
+      <div class="consol-result fail" x-show="groupError" x-text="groupError" x-cloak></div>
+      <form style="display:flex;gap:.75rem;flex-wrap:wrap;align-items:center" @submit.prevent="createGroup()">
+        <input type="text" aria-label="Group name" x-model="newGroup" placeholder="Group name" required maxlength="100" style="width:auto;flex:1;min-width:140px">
+        <button class="btn btn-primary btn-sm">Create group</button>
+      </form>
+      <template x-for="g in groups" :key="g.id">
+        <div style="margin-top:1rem">
+          <div class="history-row">
+            <div style="flex:1"><strong x-text="g.name"></strong>
+              <span class="mem-age" x-text="count(g.agents.length, 'agent') + ' · ' + count(g.memories, 'group-wide memory', 'group-wide memories')"></span></div>
+            <button class="btn btn-ghost btn-sm" @click="renameGroup(g)">Rename</button>
+            <button class="btn btn-danger btn-sm" x-show="!g.agents.length" @click="deleteGroup(g)">Delete</button>
+          </div>
+          <template x-for="p in g.projects" :key="p.name">
+            <div class="history-row" style="padding-left:1rem">
+              <div style="flex:1"><span x-text="p.name"></span>
+                <span class="mem-age" x-text="count(p.memories, 'memory', 'memories') + (p.aliases.length ? ' · also ' + p.aliases.join(', ') : '')"></span></div>
+              <button class="btn btn-ghost btn-sm" @click="renameProject(g, p)">Rename or merge</button>
+            </div>
+          </template>
+        </div>
+      </template>
+      <div class="section-title" style="margin-top:1.25rem" x-show="groupAgents.length">Which group each agent is in</div>
+      <template x-for="a in groupAgents" :key="a.agent_id">
+        <div class="history-row">
+          <div style="flex:1" x-text="a.agent_id"></div>
+          <select :aria-label="'Group for ' + a.agent_id" style="width:auto" @change="setGroup(a, $event.target.value)">
+            <option value="" :selected="!a.group_id">No group</option>
+            <template x-for="g in groups" :key="g.id"><option :value="g.id" :selected="g.id === a.group_id" x-text="g.name"></option></template>
+          </select>
+        </div>
+      </template>
+    </details>
+
     <!-- Agent keys -->
     <details class="consol-panel">
       <summary style="cursor:pointer;font-size:.9rem;font-weight:600">Agent keys</summary>
       <p style="margin-top:.75rem">Give each agent its own key. It can only read and change what that agent is allowed to, and cannot use this dashboard. Agents that approve themselves in the browser (Claude Code: <code>/mcp</code> → Authenticate) appear here too.</p>
       <form style="display:flex;gap:.75rem;flex-wrap:wrap;align-items:center" @submit.prevent="createKey()">
         <input type="text" aria-label="Agent ID" x-model="newKeyAgent" placeholder="Agent ID" required style="width:auto;flex:1;min-width:140px">
-        <label style="font-size:.82rem;display:flex;gap:.4rem;align-items:center"><input type="checkbox" x-model="newKeyShare" style="width:auto"> Can write shared and project memories</label>
+        <select aria-label="Share group" x-model="newKeyGroup" x-show="groups.length" style="width:auto" title="An agent already in a group stays there">
+          <template x-for="g in groups" :key="g.id"><option :value="g.id" x-text="g.name"></option></template>
+          <option value="">No group</option>
+        </select>
         <button class="btn btn-primary btn-sm">Create key</button>
       </form>
       <div class="consol-result success" x-show="createdKey" x-cloak>
@@ -620,8 +661,6 @@ select { background: var(--surface2); color: var(--text); border: 1px solid var(
           <div style="flex:1"><span x-text="k.agent_id"></span>
             <span class="tag" style="margin-left:.4rem" x-show="k.kind === 'oauth'" x-text="k.client_name || 'OAuth app'"></span>
             <span class="mem-age" x-text="k.revoked_at ? 'revoked ' + relTime(k.revoked_at) : 'created ' + relTime(k.created_at)"></span></div>
-          <label x-show="!k.revoked_at" style="font-size:.78rem;display:flex;gap:.35rem;align-items:center;white-space:nowrap" title="Shared memories reach every agent; project memories reach agents working in the same project">
-            <input type="checkbox" style="width:auto" :checked="!!k.can_share" :disabled="!!k.saving" @change="setSharing(k, $event.target.checked)"> Can share</label>
           <button class="btn btn-danger btn-sm" x-show="!k.revoked_at" @click="revokeKey(k)">Revoke</button>
         </div>
       </template>
@@ -678,7 +717,7 @@ select { background: var(--surface2); color: var(--text); border: 1px solid var(
               <div class="mem-summary" x-text="m.summary"></div>
               <div class="mem-meta">
                 <span class="class-badge" :class="m.memory_class === 'working_state' ? 'class-ws' : 'class-lt'" x-text="m.memory_class === 'working_state' ? 'working' : 'long-term'"></span>
-                <span class="class-badge level" x-text="m.scope_id ? m.scope + ': ' + m.scope_id : m.scope"></span>
+                <span class="class-badge level" x-text="levelName(m)"></span>
                 <span class="class-badge outdated" x-show="m.superseded_by">outdated</span>
                 <template x-for="t in (m.tags ?? [])" :key="t">
                   <span class="tag" x-text="t"></span>
@@ -698,6 +737,10 @@ select { background: var(--surface2); color: var(--text); border: 1px solid var(
               <div class="mem-content" x-show="fullMem[m.id]?.exchange" style="border-left:2px solid var(--border);padding-left:.75rem" x-text="fullMem[m.id]?.exchange"></div>
               <div class="mem-actions">
                 <button class="btn btn-ghost btn-sm" @click="copyId(m.id)">Copy ID</button>
+                <button class="btn btn-ghost btn-sm" x-show="m.superseded_by" @click="restoreMem(m)">Restore</button>
+                <select aria-label="Who can see this memory" style="width:auto" x-show="movesFor(m).length > 1" @change="moveMem(m, $event.target.value)">
+                  <template x-for="o in movesFor(m)" :key="o.value"><option :value="o.value" :selected="o.value === m.scope + ':' + (m.scope_id ?? '')" x-text="o.label"></option></template>
+                </select>
                 <button class="btn btn-danger btn-sm" @click="deleteMem(m.id)">Delete</button>
               </div>
             </div>
@@ -770,7 +813,11 @@ function app() {
     hovPeriod: null,
     keys: [],
     newKeyAgent: '',
-    newKeyShare: false,
+    newKeyGroup: '',
+    groups: [],
+    groupAgents: [],
+    newGroup: '',
+    groupError: '',
     createdKey: '',
 
     async init() {
@@ -794,7 +841,8 @@ function app() {
         sessionStorage.setItem('mcp-key', this.apiKey);
         this.authed = true;
         this.stats = await r.json();
-        await Promise.all([this.loadAgents(), this.loadMemories(), this.loadHistory(), this.loadProposals(), this.loadMetrics(), this.loadLive(), this.loadKeys()]);
+        await Promise.all([this.loadAgents(), this.loadMemories(), this.loadHistory(), this.loadProposals(), this.loadMetrics(), this.loadLive(), this.loadKeys(), this.loadGroups()]);
+        this.newKeyGroup = this.groups[0]?.id ?? '';
         this.startLive();
       } catch { this.loginError = 'Could not reach server.'; }
       finally { this.loggingIn = false; }
@@ -1271,25 +1319,94 @@ function app() {
       const r = await fetch('/api/keys', {
         method: 'POST',
         headers: { ...this.headers(), 'Content-Type': 'application/json' },
-        body: JSON.stringify({ agent_id: this.newKeyAgent, can_share: this.newKeyShare }),
+        body: JSON.stringify({ agent_id: this.newKeyAgent, group_id: this.newKeyGroup }),
       });
       const data = await r.json();
       this.createdKey = r.ok ? data.key : '';
-      if (r.ok) { this.newKeyAgent = ''; this.newKeyShare = false; }
-      await this.loadKeys();
+      if (r.ok) this.newKeyAgent = '';
+      await Promise.all([this.loadKeys(), this.loadGroups()]);
     },
 
-    async setSharing(k, on) {
-      k.saving = true;
-      const r = await fetch('/api/keys/' + k.id, {
-        method: 'PATCH',
-        headers: { ...this.headers(), 'Content-Type': 'application/json' },
-        body: JSON.stringify({ can_share: on }),
-      });
-      k.saving = false;
-      if (r.ok) k.can_share = on ? 1 : 0;
-      else { alert('Could not change sharing for ' + k.agent_id + '.'); await this.loadKeys(); }
+    async loadGroups() {
+      const r = await this.get('/api/groups');
+      const data = r.ok ? await r.json() : { groups: [], agents: [] };
+      this.groups = data.groups;
+      this.groupAgents = data.agents;
     },
+
+    /** Sends one change, shows what went wrong if anything did, and reloads what it may have affected. */
+    async changeGroups(method, path, body) {
+      this.groupError = '';
+      const r = await fetch(path, {
+        method,
+        headers: { ...this.headers(), 'Content-Type': 'application/json' },
+        body: body === undefined ? undefined : JSON.stringify(body),
+      });
+      const data = await r.json();
+      if (!r.ok) this.groupError = data.error;
+      await Promise.all([this.loadGroups(), this.loadMemories()]);
+      return r.ok ? data : null;
+    },
+
+    async createGroup() {
+      if (await this.changeGroups('POST', '/api/groups', { name: this.newGroup })) this.newGroup = '';
+    },
+
+    async renameGroup(g) {
+      const name = prompt('New name for ' + g.name, g.name);
+      if (name && name !== g.name) await this.changeGroups('PATCH', '/api/groups/' + g.id, { name });
+    },
+
+    async deleteGroup(g) {
+      if (confirm('Delete the group ' + g.name + '?')) await this.changeGroups('DELETE', '/api/groups/' + g.id);
+    },
+
+    async renameProject(g, p) {
+      const others = g.projects.filter(x => x.name !== p.name).map(x => x.name).join(', ');
+      const to = prompt('New name for ' + p.name + (others ? '. To merge it, type the name of another project: ' + others : ''), p.name);
+      if (!to || to === p.name) return;
+      const path = '/api/groups/' + g.id + '/rename-project';
+      const r = await this.changeGroups('POST', path, { from: p.name, to });
+      if (r?.needs_merge && confirm('Merge ' + p.name + ' into ' + r.name + '? Their memories cannot be told apart afterwards.')) {
+        await this.changeGroups('POST', path, { from: p.name, to, merge: true });
+      }
+    },
+
+    async setGroup(a, groupId) {
+      await this.changeGroups('PUT', '/api/group-members', { agent_id: a.agent_id, group_id: groupId || null });
+    },
+
+    levelName(m) {
+      if (m.scope === 'shared') return 'group';
+      if (m.scope === 'agent') return 'private';
+      return m.scope + ': ' + m.scope_id;
+    },
+
+    /** Where a memory can be moved: private, its whole group, or one of the group's projects. */
+    movesFor(m) {
+      if (m.memory_class !== 'long_term') return [];
+      const groupId = m.group_id || this.groupAgents.find(a => a.agent_id === m.agent_id)?.group_id;
+      const g = this.groups.find(x => x.id === groupId);
+      if (!g) return [];
+      return [
+        { value: 'agent:', label: 'Only ' + m.agent_id },
+        { value: 'shared:', label: 'Everyone in ' + g.name },
+        ...g.projects.map(p => ({ value: 'project:' + p.name, label: 'Project ' + p.name })),
+      ];
+    },
+
+    async moveMem(m, to) {
+      const at = to.indexOf(':');
+      const ok = await this.changeGroups('POST', '/api/memory/' + m.id + '/move', { scope: to.slice(0, at), project: to.slice(at + 1) });
+      if (!ok) alert(this.groupError);
+    },
+
+    async restoreMem(m) {
+      if (!confirm('Make this memory current again? What replaced it stays too.')) return;
+      if (!(await this.changeGroups('POST', '/api/memory/' + m.id + '/restore'))) alert(this.groupError);
+    },
+
+    count(n, one, many) { return n + ' ' + (n === 1 ? one : many ?? one + 's'); },
 
     async revokeKey(k) {
       if (!confirm('Revoke this key for ' + k.agent_id + '? The agent will lose access immediately.')) return;

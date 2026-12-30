@@ -9,8 +9,12 @@ export interface Env {
 }
 
 export type MemoryClass = 'long_term' | 'working_state';
+/** Who can see a memory: everyone in the group, the group while in one project, only its author, or one session of its author. */
 export const SCOPES = ['shared', 'project', 'agent', 'session'] as const;
 export type Scope = (typeof SCOPES)[number];
+/** What agents are asked instead of who may see a memory: they answer it far more reliably. */
+export const ABOUT = ['user', 'project', 'agent'] as const;
+export type About = (typeof ABOUT)[number];
 export const SOURCES = ['user_stated', 'observed', 'inferred', 'unknown'] as const;
 export type Source = (typeof SOURCES)[number] | 'consolidated';
 
@@ -28,7 +32,10 @@ export interface Memory {
   created_at: number;
   updated_at: number;
   scope: Scope;
+  /** Project name, or session handle. */
   scope_id: string;
+  /** Set for shared and project memories. */
+  group_id: string;
   source: Source;
   valid_from: number | null;
   superseded_by: string | null;
@@ -49,7 +56,8 @@ export function rowToMemory(row: MemoryRow): Memory {
 export interface Viewer {
   agent_id: string;
   admin: boolean;
-  can_share: boolean;
+  /** Empty when the agent is in no group: everything it stores is private. */
+  group_id: string;
   project?: string;
   session_id?: string;
 }
