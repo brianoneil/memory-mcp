@@ -4,7 +4,23 @@ Long-term memory for AI agents, served over MCP. Runs on one Cloudflare Worker, 
 
 ## Connect an agent
 
-Create a key for it in the dashboard (`/`, sign in with the admin key), then:
+### Approve it in the browser (no key up front)
+
+Claude Code and Codex can register themselves and wait for your approval, like Okta:
+
+```sh
+claude mcp add --transport http memory https://<worker>/mcp
+```
+
+In a session, run `/mcp`, pick `memory`, and choose Authenticate. A page opens: name the agent, paste the admin key once, approve. The issued key appears under **Agent keys** in the dashboard, where you can revoke it; access tokens last an hour and refresh on their own.
+
+Codex: `codex mcp add memory --url https://<worker>/mcp`, then `codex mcp login memory`.
+
+The server also speaks the standard OAuth endpoints (`/.well-known/oauth-protected-resource`, `/.well-known/oauth-authorization-server`, `/register`, `/authorize`, `/token`), so other MCP clients that support remote OAuth work without extra setup.
+
+### Or paste a key
+
+Create one for it in the dashboard (`/`, sign in with the admin key), then:
 
 ```json
 { "mcpServers": { "memory": {

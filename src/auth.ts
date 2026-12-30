@@ -4,9 +4,13 @@ import { Env, UserError, Viewer } from './types.js';
 /** The API_KEY secret is the admin. Agent keys are tied to one agent_id and can only act as that agent. */
 export type Identity = { admin: true } | { admin: false; agent_id: string; can_share: boolean };
 
-async function sha256(s: string): Promise<string> {
+export async function sha256(s: string): Promise<string> {
   const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s));
   return [...new Uint8Array(digest)].map(b => b.toString(16).padStart(2, '0')).join('');
+}
+
+function randomToken(prefix: string): string {
+  return prefix + [...crypto.getRandomValues(new Uint8Array(24))].map(b => b.toString(16).padStart(2, '0')).join('');
 }
 
 const recentlySeen = new WeakMap<D1Database, Map<string, Identity>>();
@@ -27,6 +31,23 @@ export async function authenticate(request: Request, env: Env): Promise<{ assume
     const admin: Identity = { admin: true };
     return { assumed: admin, verified: Promise.resolve(admin) };
   }
+  // OAuth access tokens are short-lived, so they are checked on every request instead of cached
+  if (token.startsWith('mat_')) {
+    const verified = env.DB
+      .prepare(
+        `SELECT k.agent_id, k.can_share FROM oauth_tokens t JOIN agent_keys k ON k.id = t.key_id
+         WHERE t.token_hash = ? AND t.expires_at > ? AND k.revoked_at IS NULL`
+      )
+      .bind(hash, Date.now())
+      .first<{ agent_id: string; can_share: number }>()
+      .then((row): Identity | null =>
+        row ? { admin: false, agent_id: row.agent_id, can_share: row.can_share === 1 } : null
+      );
+    return { assumed: null, verified };
+  }
+  // Refresh tokens (mrt_) are not bearer tokens, and unknown prefixes get no database lookup
+  if (!token.startsWith('mem_')) return no;
+
   let seen = recentlySeen.get(env.DB);
   if (!seen) recentlySeen.set(env.DB, (seen = new Map()));
   const known = seen;
@@ -58,7 +79,7 @@ export function toViewer(who: Identity, args: { agent_id?: string; project?: str
 
 /** The key itself is returned once and never stored. */
 export async function createKey(db: D1Database, agentId: string, canShare: boolean) {
-  const key = 'mem_' + [...crypto.getRandomValues(new Uint8Array(24))].map(b => b.toString(16).padStart(2, '0')).join('');
+  const key = randomToken('mem_');
   const id = ulid();
   await db
     .prepare(`INSERT INTO agent_keys (id, agent_id, key_hash, can_share, created_at) VALUES (?, ?, ?, ?, ?)`)
@@ -67,9 +88,27 @@ export async function createKey(db: D1Database, agentId: string, canShare: boole
   return { id, agent_id: agentId, can_share: canShare, key };
 }
 
+/** An OAuth client's refresh token. The agent key row is the credential the dashboard lists and revokes. */
+export async function createOAuthKey(db: D1Database, agentId: string, canShare: boolean, clientId: string) {
+  const refreshToken = randomToken('mrt_');
+  const id = ulid();
+  await db
+    .prepare(
+      `INSERT INTO agent_keys (id, agent_id, key_hash, can_share, created_at, kind, client_id)
+       VALUES (?, ?, ?, ?, ?, 'oauth', ?)`
+    )
+    .bind(id, agentId, await sha256(refreshToken), canShare ? 1 : 0, Date.now(), clientId)
+    .run();
+  return { id, refresh_token: refreshToken };
+}
+
 export async function listKeys(db: D1Database) {
   const { results } = await db
-    .prepare(`SELECT id, agent_id, can_share, created_at, revoked_at FROM agent_keys ORDER BY created_at DESC`)
+    .prepare(
+      `SELECT k.id, k.agent_id, k.can_share, k.created_at, k.revoked_at, k.kind, c.client_name
+       FROM agent_keys k LEFT JOIN oauth_clients c ON c.client_id = k.client_id
+       ORDER BY k.created_at DESC`
+    )
     .all();
   return results;
 }

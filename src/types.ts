@@ -2,6 +2,8 @@ export interface Env {
   DB: D1Database;
   API_KEY: string;
   AI: Ai;
+  /** Set only when the public address differs from the request, as in wrangler dev with a custom-domain route. */
+  PUBLIC_ORIGIN?: string;
 }
 
 export type MemoryClass = 'long_term' | 'working_state';

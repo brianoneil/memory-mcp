@@ -12,7 +12,7 @@ export async function openDb() {
 
 export async function clear(db: D1Database) {
   await db.batch(
-    ['memories', 'memories_archive', 'memory_embeddings', 'consolidation_proposals', 'consolidation_runs', 'events', 'agent_keys']
+    ['memories', 'memories_archive', 'memory_embeddings', 'consolidation_proposals', 'consolidation_runs', 'events', 'agent_keys', 'oauth_tokens', 'oauth_codes', 'oauth_clients']
       .map(t => db.prepare(`DELETE FROM ${t}`))
   );
 }
