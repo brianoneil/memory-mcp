@@ -180,11 +180,10 @@ export async function getLive(db: D1Database, minutes: number) {
         return { op, count: o.count, error_rate: ratio(o.errors, o.count), p50_ms: percentile(times, 0.5), p95_ms: percentile(times, 0.95) };
       })
       .sort((a, b) => b.count - a.count),
-    top_memories: ranked.map(([id, m]) => ({
-      id, hits: m.hits, weak: m.weak,
-      summary: known.get(id)?.summary ?? '(deleted memory)',
-      agent_id: known.get(id)?.agent_id ?? null,
-    })),
+    // Memories that were deleted since are dropped: a row with no name tells the reader nothing
+    top_memories: ranked
+      .filter(([id]) => known.has(id))
+      .map(([id, m]) => ({ id, hits: m.hits, weak: m.weak, summary: known.get(id)!.summary, agent_id: known.get(id)!.agent_id })),
     events: feed,
   };
 }
@@ -249,7 +248,7 @@ export async function getMetrics(db: D1Database, days: number) {
     db.prepare(
       `SELECT j.value AS id, COUNT(*) AS hits, MAX(m.summary) AS summary, MAX(m.agent_id) AS agent_id
        FROM events e, json_each(e.detail, '$.ids') j
-       LEFT JOIN memories m ON m.id = j.value
+       JOIN memories m ON m.id = j.value
        WHERE e.op = 'recall_memories' AND e.ok = 1 AND e.ts >= ?
        GROUP BY j.value ORDER BY hits DESC LIMIT 8`
     ).bind(since),
@@ -297,7 +296,7 @@ export async function getMetrics(db: D1Database, days: number) {
     },
     // Every bucket on the axis, including the quiet ones, so a gap reads as zero traffic rather than no data
     series: { bucket_ms: bucketMs, buckets: fillBuckets(traffic!, bucketMs, since) },
-    top_recalled: topRecalled!.map(x => ({ ...x, summary: x.summary ?? '(deleted memory)' })),
+    top_recalled: topRecalled!,
   };
 }
 

@@ -438,6 +438,19 @@ describe('metrics', () => {
     expect(live.buckets.reduce((a: number, b: any) => a + b.hits, 0)).toBe(1);
   });
 
+  test('a memory deleted after it was recalled drops out of the ranking', async () => {
+    const ann = await newKey('ann');
+    const { id } = await store(ann, 'heron nesting season');
+    await call(ann, 'recall_memories', { query: 'heron nesting' });
+    expect((await http('GET', '/api/live?minutes=5')).json().top_memories[0]).toMatchObject({ id });
+
+    await call(ann, 'delete_memory', { id });
+    const after = (await http('GET', '/api/live?minutes=5')).json();
+    // A row you cannot open is noise in the chart, so it is dropped; the search still counts
+    expect(after.top_memories).toEqual([]);
+    expect(after.totals.hits).toBe(1);
+  });
+
   test('live view clamps its window and is clean with no traffic', async () => {
     const idle = (await http('GET', '/api/live')).json();
     expect(idle.buckets).toHaveLength(30);
