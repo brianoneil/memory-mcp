@@ -323,6 +323,22 @@ describe('in-memory copies are never stale', () => {
     }
   });
 
+  test('the dashboard can turn sharing on and off for a key', async () => {
+    const key = await newKey('ann');
+    const b = otherInstance();
+    const share = { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'store_memory', arguments: { content: 'x', summary: 'x', scope: 'shared' } } };
+    expect((await http('POST', '/mcp', share, key, b)).text).toContain('cannot write shared');
+    const [{ id }] = (await http('GET', '/api/keys')).json();
+    expect((await http('PATCH', `/api/keys/${id}`, { can_share: true })).status).toBe(200);
+    expect((await http('GET', '/api/keys')).json()[0].can_share).toBe(1);
+    expect((await http('POST', '/mcp', share, key, b)).text).not.toContain('cannot write shared');
+    await http('PATCH', `/api/keys/${id}`, { can_share: false });
+    expect((await http('POST', '/mcp', share, key, b)).text).toContain('cannot write shared');
+    expect((await http('PATCH', `/api/keys/${id}`, { can_share: 'yes' })).status).toBe(400);
+    await http('DELETE', `/api/keys/${id}`);
+    expect((await http('PATCH', `/api/keys/${id}`, { can_share: true })).status).toBe(400);
+  });
+
   test('a revoked or downgraded key loses access at once on an instance that remembers it', async () => {
     const key = await newKey('ann', true);
     const b = otherInstance();

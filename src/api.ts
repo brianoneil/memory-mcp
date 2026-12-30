@@ -1,4 +1,4 @@
-import { createKey, listKeys, revokeKey } from './auth.js';
+import { createKey, listKeys, revokeKey, setKeySharing } from './auth.js';
 import { consolidationDetail, runConsolidation } from './consolidate.js';
 import { deleteMemory, getMemory, updateMemory } from './db.js';
 import { embedMissing } from './embed.js';
@@ -128,6 +128,12 @@ async function route(request: Request, env: Env, pathname: string): Promise<Resp
   }
   const keyId = pathname.match(/^\/api\/keys\/([^/]+)$/)?.[1];
   if (keyId && request.method === 'DELETE') return json({ revoked: await revokeKey(db, keyId) });
+  if (keyId && request.method === 'PATCH') {
+    const body = (await request.json()) as { can_share?: unknown };
+    if (typeof body.can_share !== 'boolean') throw new UserError('can_share must be true or false');
+    if (!(await setKeySharing(db, keyId, body.can_share))) throw new UserError('No active key with that id');
+    return json({ id: keyId, can_share: body.can_share });
+  }
 
   return null;
 }

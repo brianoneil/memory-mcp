@@ -113,6 +113,15 @@ export async function listKeys(db: D1Database) {
   return results;
 }
 
+/** Takes effect on the key's next request: every reply waits for the database, never the cache. */
+export async function setKeySharing(db: D1Database, id: string, canShare: boolean): Promise<boolean> {
+  const r = await db
+    .prepare(`UPDATE agent_keys SET can_share = ? WHERE id = ? AND revoked_at IS NULL`)
+    .bind(canShare ? 1 : 0, id)
+    .run();
+  return r.meta.changes > 0;
+}
+
 export async function revokeKey(db: D1Database, id: string): Promise<boolean> {
   const r = await db.prepare(`UPDATE agent_keys SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL`).bind(Date.now(), id).run();
   return r.meta.changes > 0;
