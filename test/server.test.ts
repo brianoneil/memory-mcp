@@ -438,6 +438,22 @@ describe('metrics', () => {
     expect(live.buckets.reduce((a: number, b: any) => a + b.hits, 0)).toBe(1);
   });
 
+  test('the live snapshot carries the sidebar, so a new agent appears without a reload', async () => {
+    const before = (await http('GET', '/api/live?minutes=5')).json();
+    expect(before.sidebar).toMatchObject({ stats: { total_memories: 0, total_agents: 0 }, agents: [] });
+
+    const ann = await newKey('ann');
+    await store(ann, 'heron nesting season');
+
+    const after = (await http('GET', '/api/live?minutes=5')).json();
+    expect(after.sidebar.stats).toMatchObject({ total_memories: 1, total_agents: 1 });
+    expect(after.sidebar.stats.by_importance).toEqual([{ importance: 3, count: 1 }]);
+    expect(after.sidebar.agents[0]).toMatchObject({ agent_id: 'ann', count: 1 });
+    // The REST endpoints and the push must never disagree
+    expect((await http('GET', '/api/agents')).json()).toEqual(after.sidebar.agents);
+    expect((await http('GET', '/api/stats')).json()).toEqual(after.sidebar.stats);
+  });
+
   test('a memory deleted after it was recalled drops out of the ranking', async () => {
     const ann = await newKey('ann');
     const { id } = await store(ann, 'heron nesting season');

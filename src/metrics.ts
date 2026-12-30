@@ -82,6 +82,30 @@ function finish(b: MutableBucket): TrafficBucket {
 
 const WRITES = new Set(['store_memory', 'update_memory', 'update_working_state']);
 
+/**
+ * What the dashboard sidebar shows. The live push sends this with every snapshot, so a new agent or a
+ * deleted memory appears without a reload, and the REST endpoints read the same queries.
+ */
+export async function getSidebar(db: D1Database) {
+  const [totals, importance, agents] = await db.batch<any>([
+    db.prepare(`SELECT COUNT(*) AS total, COUNT(DISTINCT agent_id) AS agents FROM memories`),
+    db.prepare(`SELECT importance, COUNT(*) AS count FROM memories GROUP BY importance ORDER BY importance`),
+    db.prepare(
+      `SELECT agent_id, COUNT(*) AS count, SUM(memory_class = 'working_state') AS working_state_count,
+              MAX(updated_at) AS last_active, AVG(importance) AS avg_importance
+       FROM memories GROUP BY agent_id ORDER BY count DESC`
+    ),
+  ]);
+  return {
+    stats: {
+      total_memories: totals!.results[0]?.total ?? 0,
+      total_agents: totals!.results[0]?.agents ?? 0,
+      by_importance: importance!.results,
+    },
+    agents: agents!.results,
+  };
+}
+
 /** Adds one event to a bucket. Shared by the live view and the longer windows so their numbers agree. */
 function apply(b: MutableBucket, row: Pick<EventRow, 'op' | 'ok' | 'latency_ms' | 'detail'>): Record<string, any> {
   const detail = parseDetail(row.detail);
@@ -185,6 +209,8 @@ export async function getLive(db: D1Database, minutes: number) {
       .filter(([id]) => known.has(id))
       .map(([id, m]) => ({ id, hits: m.hits, weak: m.weak, summary: known.get(id)!.summary, agent_id: known.get(id)!.agent_id })),
     events: feed,
+    // Rides along so the sidebar (totals, importance bars, agent list) follows along live
+    sidebar: await getSidebar(db),
   };
 }
 

@@ -2,7 +2,7 @@ import { createKey, listKeys, revokeKey } from './auth.js';
 import { consolidationDetail, runConsolidation } from './consolidate.js';
 import { deleteMemory, getMemory, updateMemory } from './db.js';
 import { embedMissing } from './embed.js';
-import { getLive, getMetrics, record } from './metrics.js';
+import { getLive, getMetrics, getSidebar, record } from './metrics.js';
 import { ProposalStatus, applyProposal, listProposals, rejectProposal, undoProposal } from './proposals.js';
 import { recall } from './search.js';
 import { Env, UserError, Viewer } from './types.js';
@@ -32,24 +32,9 @@ async function route(request: Request, env: Env, pathname: string): Promise<Resp
   };
   const admin: Viewer = { agent_id: params.get('agent_id') ?? 'admin', admin: true, can_share: true };
 
-  if (route === 'GET /api/agents') {
-    const { results } = await db.prepare(
-      `SELECT agent_id, COUNT(*) as count, SUM(memory_class = 'working_state') as working_state_count,
-              MAX(updated_at) as last_active, AVG(importance) as avg_importance
-       FROM memories GROUP BY agent_id ORDER BY count DESC`
-    ).all();
-    return json(results);
-  }
-
-  if (route === 'GET /api/stats') {
-    const [totals, byImportance] = await db.batch<any>([
-      db.prepare(`SELECT COUNT(*) as total, COUNT(DISTINCT agent_id) as agents FROM memories`),
-      db.prepare(`SELECT importance, COUNT(*) as count FROM memories GROUP BY importance ORDER BY importance`),
-    ]);
-    return json({
-      total_memories: totals!.results[0].total, total_agents: totals!.results[0].agents, by_importance: byImportance!.results,
-    });
-  }
+  // The sidebar's numbers. The live push sends the same object, so the two never disagree.
+  if (route === 'GET /api/agents') return json((await getSidebar(db)).agents);
+  if (route === 'GET /api/stats') return json((await getSidebar(db)).stats);
 
   if (route === 'GET /api/metrics') return json(await getMetrics(db, number('days', 7, 90)));
 

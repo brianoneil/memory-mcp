@@ -837,7 +837,18 @@ function app() {
     async loadLive() {
       const r = await this.get('/api/live?minutes=' + this.liveMinutes);
       if (!r.ok) return;
-      this.live = await r.json();
+      this.applyLive(await r.json(), false);
+    },
+
+    /** One place for every snapshot, so the pushed copy and the polled copy behave the same. */
+    applyLive(next, pushed) {
+      if (pushed) this.liveMode = 'socket';
+      // The sidebar is part of the snapshot: new agents and memory counts follow without a reload
+      if (next.sidebar) {
+        this.stats = next.sidebar.stats;
+        this.agents = next.sidebar.agents;
+      }
+      this.live = next;
       this.liveAt = Date.now();
     },
 
@@ -859,11 +870,7 @@ function app() {
       let socket;
       try { socket = new WebSocket(url, ['live', token]); } catch { return; }
       this.liveSocket = socket;
-      socket.onmessage = e => {
-        this.liveMode = 'socket';
-        this.live = JSON.parse(e.data);
-        this.liveAt = Date.now();
-      };
+      socket.onmessage = e => this.applyLive(JSON.parse(e.data), true);
       socket.onclose = () => {
         if (this.liveSocket !== socket) return;
         this.liveSocket = null;
