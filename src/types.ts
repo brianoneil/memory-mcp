@@ -2,6 +2,8 @@ export interface Env {
   DB: D1Database;
   API_KEY: string;
   AI: Ai;
+  /** Set only when the public address differs from the request, as in wrangler dev with a custom-domain route. */
+  PUBLIC_ORIGIN?: string;
   /** Absent when the hub is not bound: the dashboard then falls back to polling */
   LIVE?: DurableObjectNamespace;
 }

@@ -606,7 +606,7 @@ select { background: var(--surface2); color: var(--text); border: 1px solid var(
     <!-- Agent keys -->
     <details class="consol-panel">
       <summary style="cursor:pointer;font-size:.9rem;font-weight:600">Agent keys</summary>
-      <p style="margin-top:.75rem">Give each agent its own key. It can only read and change what that agent is allowed to, and cannot use this dashboard.</p>
+      <p style="margin-top:.75rem">Give each agent its own key. It can only read and change what that agent is allowed to, and cannot use this dashboard. Agents that approve themselves in the browser (Claude Code: <code>/mcp</code> → Authenticate) appear here too.</p>
       <form style="display:flex;gap:.75rem;flex-wrap:wrap;align-items:center" @submit.prevent="createKey()">
         <input type="text" aria-label="Agent ID" x-model="newKeyAgent" placeholder="Agent ID" required style="width:auto;flex:1;min-width:140px">
         <label style="font-size:.82rem;display:flex;gap:.4rem;align-items:center"><input type="checkbox" x-model="newKeyShare" style="width:auto"> Can write shared and project memories</label>
@@ -617,7 +617,9 @@ select { background: var(--surface2); color: var(--text); border: 1px solid var(
       </div>
       <template x-for="k in keys" :key="k.id">
         <div class="history-row">
-          <div style="flex:1"><span x-text="k.agent_id"></span> <span class="mem-age" x-text="(k.can_share ? 'can share · ' : '') + (k.revoked_at ? 'revoked ' + relTime(k.revoked_at) : 'created ' + relTime(k.created_at))"></span></div>
+          <div style="flex:1"><span x-text="k.agent_id"></span>
+            <span class="tag" style="margin-left:.4rem" x-show="k.kind === 'oauth'" x-text="k.client_name || 'OAuth app'"></span>
+            <span class="mem-age" x-text="(k.can_share ? 'can share · ' : '') + (k.revoked_at ? 'revoked ' + relTime(k.revoked_at) : 'created ' + relTime(k.created_at))"></span></div>
           <button class="btn btn-danger btn-sm" x-show="!k.revoked_at" @click="revokeKey(k)">Revoke</button>
         </div>
       </template>

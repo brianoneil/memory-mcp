@@ -5,3 +5,4 @@ dist/
 .dev.vars
 backups/
 eval/.cache/
+.claude/
