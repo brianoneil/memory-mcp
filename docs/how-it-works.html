@@ -1,0 +1,59 @@
+<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>How memory-mcp works</title>
+<style>
+:where(:root){--background:#fff;--foreground:#17171c;--muted-foreground:#666a73;--card:#f6f6f8;--border:#e3e3e8;--primary:#4f46e5;--success:#15803d;--radius:10px;--font-sans:system-ui,sans-serif;--font-mono:ui-monospace,monospace}
+@media (prefers-color-scheme:dark){:where(:root){--background:#111114;--foreground:#ececf1;--muted-foreground:#9a9da6;--card:#1a1a1f;--border:#2c2c33;--primary:#8b85ff;--success:#4ade80}}
+body{font:14px/1.5 var(--font-sans);color:var(--foreground);margin:0 auto;max-width:760px}
+:where(html){background:var(--background)}
+h1{font-size:28px;margin:0;letter-spacing:-.02em}h2{font-size:11px;text-transform:uppercase;letter-spacing:.09em;color:var(--primary);margin:24px 0 10px}
+p{margin:4px 0}.sub{color:var(--muted-foreground);font-size:15px}
+.grid{display:grid;gap:10px;grid-template-columns:repeat(auto-fit,minmax(150px,1fr))}
+.box{background:var(--card);border-radius:var(--radius);padding:14px 16px}
+.box>b:first-child{display:block}.box span,.note{color:var(--muted-foreground);font-size:12.5px}
+.step{border-top:3px solid var(--primary)}
+code{font:12px var(--font-mono);color:var(--primary)}
+ul{margin:6px 0 0;padding-left:18px}li{margin:2px 0}
+table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}td,th{padding:6px 8px;border-bottom:1px solid var(--border);text-align:right}td:first-child,th:first-child{text-align:left;padding-left:0}th{font-size:11.5px;color:var(--muted-foreground);font-weight:500}
+.win{color:var(--success);font-weight:600}
+</style>
+<h1>memory-mcp</h1>
+<p class="sub">One memory that all your agents share, so what you tell one today, another knows next week.</p>
+
+<h2>A conversation</h2>
+<div class="grid">
+<div class="box step"><b>1 · Start</b><code>start_session</code><br><span>Once. Returns your preferences, important facts and unfinished work.</span></div>
+<div class="box step"><b>2 · Listen</b><code>store_memory</code><br><span>On any message with something worth keeping, saved right away.</span></div>
+<div class="box step"><b>3 · Look up</b><code>recall_memories</code><br><span>When something from the past would help.</span></div>
+<div class="box step"><b>4 · Leave a note</b><code>update_working_state</code><br><span>Only if work is left unfinished.</span></div>
+</div>
+
+<h2>What gets remembered</h2>
+<div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(260px,1fr))">
+<div class="box"><b>Keep</b><ul><li>Who people are</li><li>Lasting preferences and corrections</li><li>Decisions and why; what was ruled out</li><li>Deadlines, surprising causes</li></ul></div>
+<div class="box"><b>Skip</b><ul><li>The task itself and what was done</li><li>Anything the files already say</li><li>Ideas still open; things only true today</li><li>Secrets: store <i>where</i> they are kept</li></ul></div>
+</div>
+<p class="note">Changed facts replace old ones; the old version stays as history.</p>
+
+<h2>Under the hood</h2>
+<div class="grid">
+<div class="box"><b>One Cloudflare Worker</b><span>Speaks MCP. Stores everything in a D1 database.</span></div>
+<div class="box"><b>Fast search</b><span>Meaning, keywords, names and dates. No AI service is called to search.</span></div>
+<div class="box"><b>Background indexing</b><span>A memory is searchable at once; better vectors follow from Workers AI.</span></div>
+<div class="box"><b>Tidying up</b><span>AI suggests merging duplicates. Nothing changes until you approve, and it can be undone.</span></div>
+</div>
+
+<h2>Set up an agent</h2>
+<div class="box">
+<span style="color:var(--foreground);font-size:14px"><b>1.</b> Create a key in the dashboard, one per agent, all with the <b>same agent name</b> so they share memories.</span><br>
+<b>2.</b> Add the server: <code>https://mem.harnesshq.dev/mcp</code><br>
+<b>3.</b> Paste <code>AGENTS-snippet.md</code> into the project's <code>AGENTS.md</code>. If there is a <code>CLAUDE.md</code>, add the line <code>@AGENTS.md</code>.
+</div>
+
+<h2>Does it help?</h2>
+<table>
+<tr><th>Test agents, held-out conversations</th><th>Before</th><th>Now</th></tr>
+<tr><td>Claude Haiku · facts kept</td><td>40%</td><td class="win">89%</td></tr>
+<tr><td>Claude Haiku · later questions right</td><td>50%</td><td class="win">95%</td></tr>
+<tr><td>Codex Luna · facts kept</td><td>7%</td><td class="win">70%</td></tr>
+<tr><td>Codex Luna · later questions right</td><td>27%</td><td class="win">69%</td></tr>
+</table>
+<p class="note">Before: old server instructions only. Now: new server instructions plus the AGENTS.md section. Small scripted test, 2–6 runs per conversation. These are small models; Claude Sonnet already scored above 90% before.</p>
